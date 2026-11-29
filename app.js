@@ -181,6 +181,7 @@
         if (out.code === 'NON_CONNECTE' || out.code === 'ACCES_REFUSE') {
           deconnecter(out.error);
         }
+        if (out.code === 'HORS_HORAIRES') montrerFerme(out.error);
         const e = new Error(out.error || 'Erreur inconnue');
         e.code = out.code;
         e.serveur = true;
@@ -235,6 +236,16 @@
     initGoogle();
   }
 
+  /** Écran « appli fermée » : hors des horaires de travail de la personne */
+  function montrerFerme(msg) {
+    $('#app').hidden = true;
+    $('#login').hidden = true;
+    $('#ferme').hidden = false;
+    $('#ferme-msg').textContent = msg || 'L\'appli est fermée en dehors des horaires de travail.';
+    $('#ferme-retry').onclick = () => { $('#ferme').hidden = true; demarrer(); };
+    $('#ferme-out').onclick = () => { $('#ferme').hidden = true; deconnecter(); };
+  }
+
   function deconnecter(msg) {
     S.token = null;
     stocker('sa_token', null);
@@ -254,7 +265,7 @@
         afficher();
       }
     } catch (e) {
-      if (e.code !== 'NON_CONNECTE' && e.code !== 'ACCES_REFUSE') montrerConnexion(e.message);
+      if (e.code !== 'NON_CONNECTE' && e.code !== 'ACCES_REFUSE' && e.code !== 'HORS_HORAIRES') montrerConnexion(e.message);
     }
   }
 
@@ -1049,6 +1060,56 @@
   };
   const LETTRES = ['L', 'M', 'M', 'J', 'V', 'S', 'D'];
 
+  function joursOuvresListe() {
+    const t = (S.data.reglages || {}).joursOuvres;
+    return String(t === undefined || t === '' ? '1,2,3,4' : t).split(',').map((x) => Number(x.trim())).filter((n) => n >= 0 && n <= 6);
+  }
+
+  /** Réglages > Horaires d'accès : qui peut ouvrir l'appli, et quand */
+  function blocHoraires() {
+    const r = S.data.reglages || {};
+    const actif = r.accesHorairesActif === 'oui';
+    const gens = (S.data.users || []).filter((u) => u.role !== 'admin' && u.actif !== 'non');
+    const jours = [[1, 'Lundi'], [2, 'Mardi'], [3, 'Mercredi'], [4, 'Jeudi'], [5, 'Vendredi'], [6, 'Samedi'], [0, 'Dimanche']];
+    const hm = (m) => String(Math.floor(m / 60)).padStart(2, '0') + ':' + String(m % 60).padStart(2, '0');
+    const bloc = (u) => {
+      const h = u.horairesLus || {};
+      const limite = u.limiter !== 'non';
+      const lignes = jours.map((j) => {
+        const p = h[j[0]];
+        return '<tr data-jour="' + j[0] + '"><td><label class="check"><input type="checkbox" name="on"' + (p ? ' checked' : '') + '> ' + j[1] + '</label></td>' +
+          '<td><input type="time" name="deb" value="' + (p ? hm(p[0]) : '08:00') + '"></td>' +
+          '<td><input type="time" name="fin" value="' + (p ? hm(p[1]) : '17:00') + '"></td></tr>';
+      }).join('');
+      const etat = !actif || !limite ? '' : (u.accesMaintenant === 'oui'
+        ? '<span class="pill green">Ouvert en ce moment</span>' : '<span class="pill">Fermé en ce moment</span>');
+      return '<div data-horaires-user="' + esc(u.email) + '" style="border-top:1px solid var(--line);padding:12px 0">' +
+        '<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between">' +
+        '<strong>' + esc(u.nom || u.email) + '</strong> <span class="muted small">Technicien</span> ' + etat + '</div>' +
+        '<label class="check" style="margin:8px 0"><input type="checkbox" name="limiter"' + (limite ? ' checked' : '') + '> Limiter l\'accès de cette personne à ses horaires</label>' +
+        '<div style="overflow-x:auto"><table class="users"><thead><tr><th>Jour travaillé</th><th>De</th><th>À</th></tr></thead><tbody>' + lignes + '</tbody></table></div>' +
+        '<div class="actions" style="margin-top:8px">' +
+        '<button type="button" class="btn" data-act="deroger" data-email="' + esc(u.email) + '" data-ouvrir="' + (u.deroge ? 'non' : 'oui') + '">' +
+        (u.deroge ? 'Rétablir les horaires' : 'Ouvrir l\'accès aujourd\'hui') + '</button>' +
+        '<button type="button" class="btn ghost" data-act="copyHoraires" data-email="' + esc(u.email) + '">Copier ces horaires aux autres</button></div>' +
+        (u.deroge ? '<p class="muted small" style="margin:6px 0 0">Accès ouvert pour toute la journée. Il se referme tout seul à minuit.</p>' : '') +
+        '</div>';
+    };
+    return '<div class="card" id="f-horaires"><h2>Horaires d\'accès</h2>' +
+      '<p class="muted small" style="margin-top:0">Quand c\'est activé, les techniciens n\'ouvrent l\'appli que pendant leurs horaires. ' +
+      'Elle reste fermée les jours fériés et les jours non travaillés de l\'entreprise (réglage « Jours non travaillés »). ' +
+      'Les administrateurs ne sont jamais limités.</p>' +
+      '<div class="row2"><label class="field"><span>Limiter l\'accès aux horaires</span><select name="acces-actif"><option value="non"' + (actif ? '' : ' selected') + '>Désactivé : accès à toute heure</option>' +
+      '<option value="oui"' + (actif ? ' selected' : '') + '>Activé</option></select></label>' +
+      '<label class="field"><span>Marge avant et après (minutes)</span><input type="number" name="acces-marge" min="0" max="180" step="5" value="' + esc(r.accesMarge || '30') + '">' +
+      '<small>Pour pouvoir consulter la veille au soir ou un peu avant la prise de poste.</small></label></div>' +
+      '<label class="field"><span>Notifications sur téléphone hors horaires</span><select name="acces-notifs"><option value="oui"' + (r.accesCoupeNotifs !== 'non' ? ' selected' : '') + '>Coupées : rien n\'est envoyé tant que l\'appli est fermée</option>' +
+      '<option value="non"' + (r.accesCoupeNotifs === 'non' ? ' selected' : '') + '>Activées : elles arrivent à toute heure</option></select>' +
+      '<small>Une notification coupée n\'est pas renvoyée plus tard. Les mails, eux, partent normalement.</small></label>' +
+      (gens.length ? gens.map(bloc).join('') : '<p class="muted">Aucun technicien actif : ajoutez-les dans « Utilisateurs » plus bas.</p>') +
+      '<div class="actions" style="margin-top:12px"><button class="btn primary" data-act="saveHoraires">Enregistrer les horaires</button></div></div>';
+  }
+
   function vueReglages() {
     const r = S.data.reglages;
     const opt = (v, cur, label) => '<option value="' + v + '"' + (String(cur) === String(v) ? ' selected' : '') + '>' + label + '</option>';
@@ -1095,10 +1156,16 @@
       '<div class="row3"><label class="field"><span>Lecture automatique de l\'agenda</span><select name="agendaActif">' + opt('oui', r.agendaActif, 'Oui, toutes les heures') + opt('non', r.agendaActif, 'Non') + '</select></label>' +
       '<label class="field"><span>Regarder en arrière (jours)</span><input type="number" min="1" name="joursAgendaPasse" value="' + esc(r.joursAgendaPasse) + '"></label>' +
       '<label class="field"><span>Regarder en avant (jours)</span><input type="number" min="1" name="joursAgendaFutur" value="' + esc(r.joursAgendaFutur) + '"></label></div>' +
-      '<div class="field"><span>Horaires des interventions (écrites dans l\'agenda)</span><div class="row2">' +
+      '<div class="field"><span>Jours travaillés par l\'entreprise</span><div class="choices" id="jours-ouvres" style="flex-wrap:wrap;gap:6px 14px">' +
+      [[1, 'Lundi'], [2, 'Mardi'], [3, 'Mercredi'], [4, 'Jeudi'], [5, 'Vendredi'], [6, 'Samedi'], [0, 'Dimanche']].map((j) =>
+        '<label><input type="checkbox" name="jourOuvre" value="' + j[0] + '"' + (joursOuvresListe().indexOf(j[0]) >= 0 ? ' checked' : '') + '><span>' + j[1] + '</span></label>').join('') +
+      '</div><small>Les autres jours, ainsi que les jours fériés, ferment l\'appli aux techniciens (si les horaires d\'accès sont activés).</small></div>' +
+      '<div class="field"><span>Heures d\'ouverture de l\'entreprise (aussi utilisées pour les interventions écrites dans l\'agenda)</span><div class="row2">' +
       '<label class="field"><span class="small muted" style="font-weight:400">Matin</span><div class="actions"><input type="time" name="matinDebut" value="' + esc(r.matinDebut || '08:00') + '"> à <input type="time" name="matinFin" value="' + esc(r.matinFin || '12:00') + '"></div></label>' +
       '<label class="field"><span class="small muted" style="font-weight:400">Après-midi</span><div class="actions"><input type="time" name="apremDebut" value="' + esc(r.apremDebut || '13:30') + '"> à <input type="time" name="apremFin" value="' + esc(r.apremFin || '17:30') + '"></div></label>' +
       '</div><small>Une journée va du début du matin à la fin de l\'après-midi.</small></div>' +
+      '<label class="field"><span>Jours non travaillés</span><input type="text" name="joursNonTravailles" value="' + esc(r.joursNonTravailles || '') + '" placeholder="Ex. : 2026-12-24/2027-01-02, 2027-05-07">' +
+      '<small>En plus des jours fériés (comptés automatiquement). Dates au format AAAA-MM-JJ, ou périodes AAAA-MM-JJ/AAAA-MM-JJ, séparées par une virgule.</small></label>' +
       '<label class="field"><span>Identifiant de l\'agenda</span><input type="text" name="agendaId" value="' + esc(r.agendaId) + '" placeholder="Vide = agenda principal du compte contact"></label>' +
       '<h2 style="margin-top:8px">Mode test</h2>' +
       '<div class="row2"><label class="field"><span>Mode test</span><select name="modeTest">' + opt('oui', r.modeTest, 'Activé') + opt('non', r.modeTest, 'Désactivé (utilisation réelle)') + '</select>' +
@@ -1112,6 +1179,7 @@
         .map((x) => '<code>{' + x + '}</code>').join(' ') + '. Un bouton « Ouvrir le dossier » est ajouté en bas de chaque mail.</div>' +
       mails + '<button class="btn primary" data-act="saveMails" style="margin-top:6px">Enregistrer les mails</button></div>' +
 
+      blocHoraires() +
       '<div class="card"><h2>Utilisateurs</h2><p class="muted small" style="margin-top:0">Seules ces adresses Google peuvent se connecter. Elles ont aussi accès aux PDF et photos dans Google Drive. « Téléphone » demande que la personne ait activé les notifications dans « Mon téléphone » ; sinon, elle reçoit le mail.</p>' +
       '<div style="overflow-x:auto"><table class="users"><thead><tr><th>Adresse Gmail</th><th>Nom</th><th>Rôle</th><th>Reçoit les rappels par</th><th>Actif</th><th></th></tr></thead><tbody id="users-body">' + users + '</tbody></table></div>' +
       '<div class="actions" style="margin-top:12px"><button class="btn" data-act="addUser">+ Ajouter une personne</button><button class="btn primary" data-act="saveUsers">Enregistrer les utilisateurs</button></div></div>' +
@@ -1785,6 +1853,40 @@
       tb.lastElementChild.querySelector('input').focus();
     },
     delUser: (el) => el.closest('tr').remove(),
+    saveHoraires: () => essayer(async () => {
+      const users = Array.from(document.querySelectorAll('#f-horaires [data-horaires-user]')).map((bloc) => {
+        const horaires = {};
+        bloc.querySelectorAll('tr[data-jour]').forEach((tr) => {
+          if (tr.querySelector('[name=on]').checked) horaires[tr.dataset.jour] = [tr.querySelector('[name=deb]').value, tr.querySelector('[name=fin]').value];
+        });
+        return { email: bloc.dataset.horairesUser, limiter: bloc.querySelector('[name=limiter]').checked ? 'oui' : 'non', horaires };
+      });
+      await agir('enregistrerHoraires', {
+        actif: document.querySelector('#f-horaires [name=acces-actif]').value,
+        marge: document.querySelector('#f-horaires [name=acces-marge]').value,
+        coupeNotifs: document.querySelector('#f-horaires [name=acces-notifs]').value,
+        users
+      }, 'Horaires d\'accès enregistrés');
+      await afficher();
+    }),
+    deroger: (el) => essayer(async () => {
+      const ouvrir = el.dataset.ouvrir === 'oui';
+      await agir('deroger', { email: el.dataset.email, ouvrir }, ouvrir ? 'Accès ouvert pour aujourd\'hui' : 'Horaires rétablis');
+      await afficher();
+    }),
+    copyHoraires: (el) => {
+      const source = el.closest('[data-horaires-user]');
+      document.querySelectorAll('#f-horaires [data-horaires-user]').forEach((bloc) => {
+        if (bloc === source) return;
+        source.querySelectorAll('tr[data-jour]').forEach((tr) => {
+          const cible = bloc.querySelector('tr[data-jour="' + tr.dataset.jour + '"]');
+          cible.querySelector('[name=on]').checked = tr.querySelector('[name=on]').checked;
+          cible.querySelector('[name=deb]').value = tr.querySelector('[name=deb]').value;
+          cible.querySelector('[name=fin]').value = tr.querySelector('[name=fin]').value;
+        });
+      });
+      toast('Horaires copiés. Pensez à enregistrer.');
+    },
     saveUsers: () => essayer(async () => {
       const users = Array.from(document.querySelectorAll('#users-body tr')).map((tr) => ({
         email: tr.querySelector('[name=email]').value.trim().toLowerCase(),
@@ -1848,6 +1950,10 @@
         ev.preventDefault();
         const v = {};
         new FormData(ev.target).forEach((val, k) => { v[k] = String(val).trim(); });
+        delete v.jourOuvre;
+        const jo = Array.from(ev.target.querySelectorAll('input[name=jourOuvre]:checked')).map((c) => c.value);
+        if (!jo.length) { toast('Cochez au moins un jour travaillé.'); return; }
+        v.joursOuvres = [1, 2, 3, 4, 5, 6, 0].filter((n) => jo.indexOf(String(n)) >= 0).join(',');
         essayer(async () => { await agir('enregistrerReglages', v, 'Réglages enregistrés'); await afficher(); });
       };
     }
