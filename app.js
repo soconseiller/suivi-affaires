@@ -288,7 +288,7 @@
       receptions: S.data.commandes.filter((c2) => ouvert(parId(c2.dossierId)) && recepOuverte(c2) && c2.dateLivraison && c2.dateLivraison <= today()).length,
       receptionsRetard: S.data.commandes.filter((c2) => ouvert(parId(c2.dossierId)) && (enRetard.reception(c2) || c2.receptionStatut === 'non_conforme')).length,
       aPlanifier: dOuverts.filter((d) => ['commande', 'materiel'].indexOf(d.etape) >= 0 && !d.dateDebut).length,
-      enCours: ds.filter((d) => d.etape === 'en_cours').length,
+      enCours: ds.filter((d) => d.etape === 'en_cours' && (Number(d.avancement) || 0) < 100).length,
       planifies: dOuverts.filter((d) => ['planifie', 'en_cours'].indexOf(d.etape) >= 0 || (d.dateDebut && ['commande', 'materiel'].indexOf(d.etape) >= 0)).length,
       factures: fs.filter((f) => f.faite !== 'oui' && parId(f.dossierId)).length
     };
@@ -561,7 +561,8 @@
         '<div class="bar-row"><span>' + esc(m) + '</span><div class="bar-track"><div class="bar-fill" style="width:' + Math.round((100 * motifs[m]) / maxM) + '%"></div></div><span class="v">' + motifs[m] + '</span></div>').join('') + '</div>'
       : '<p class="muted small">Aucun devis refusé pour l\'instant.</p>';
 
-    const chantiers = ds.filter((d) => d.etape === 'en_cours' || d.etape === 'planifie').sort((a, b) => ((a.dateDebut || 'z') < (b.dateDebut || 'z') ? -1 : 1));
+    // Un chantier à 100 % compte comme terminé : il n'est plus dans la liste
+    const chantiers = ds.filter((d) => (d.etape === 'en_cours' || d.etape === 'planifie') && (Number(d.avancement) || 0) < 100).sort((a, b) => ((a.dateDebut || 'z') < (b.dateDebut || 'z') ? -1 : 1));
 
     const h = new Date().getHours();
     return '<div class="page-head"><div><h1>' + (h < 18 ? 'Bonjour' : 'Bonsoir') + ' ' + esc((u.nom || '').split(' ')[0]) + '</h1>' +
@@ -596,9 +597,12 @@
       '</div></div>' +
       '<div class="card"><h2>Motifs de refus</h2>' + motifsHtml + '</div>' +
       '<div class="card"><h2>Chantiers</h2>' +
-      (chantiers.length ? '<ul class="mini-list">' + chantiers.map((d) =>
-        '<li style="display:block"><a href="#/dossier/' + d.id + '">' + esc(nomChantier(d)) + '</a>' +
-        '<div class="progress-line"><div class="progress"><span style="width:' + (Number(d.avancement) || 0) + '%"></span></div>' + (Number(d.avancement) || 0) + ' %</div></li>').join('') + '</ul>'
+      (chantiers.length ? '<div class="loupe loupe-petite" style="margin-bottom:8px"><svg class="loupe-ico" width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7" fill="none" stroke="currentColor" stroke-width="2"/><path d="M20 20l-4-4" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>' +
+        '<input type="search" id="chantiers-q" placeholder="Rechercher un chantier…" autocomplete="off" aria-label="Rechercher un chantier"></div>' +
+        '<ul class="mini-list" id="chantiers-liste" style="max-height:420px;overflow-y:auto">' + chantiers.map((d) =>
+        '<li style="display:block" data-cherche="' + esc(sansAccent([nomChantier(d), nomClient(d), d.lieu, d.chantier, d.numDevis].join(' '))) + '"><a href="#/dossier/' + d.id + '">' + esc(nomChantier(d)) + '</a>' +
+        '<div class="progress-line"><div class="progress"><span style="width:' + (Number(d.avancement) || 0) + '%"></span></div>' + (Number(d.avancement) || 0) + ' %</div></li>').join('') + '</ul>' +
+        '<p class="muted small" id="chantiers-vide" hidden>Aucun chantier ne correspond.</p>'
         : '<p class="muted small">Aucun chantier planifié.</p>') + '</div>' +
       '</div>';
   }
@@ -986,18 +990,281 @@
   /* ================================================================
    * ÉCRAN CHANTIER (TECHNICIEN, TÉLÉPHONE)
    * ================================================================ */
+  /* ---------- Aides reprises de l'appli de base (recherche, filtres) ---------- */
+  const motsDe = (q) => sansAccent(q).split(/[\s,;]+/).filter(Boolean);
+  const mod = (k) => k !== 'discussion' && k !== 'materiel';
+  const moi = () => S.data.user.email;
+  const passee = (c) => c.statut !== 'demandee';
+  const techniciens = () => (S.data.users || []).filter((u) => u.role === 'technicien' && u.actif !== 'non');
+  const pillMessages = () => '';
+  function pillZone(z) { return z ? '<span class="zone">' + (z === 'GD' ? 'Grand déplacement' : 'Zone ' + esc(z)) + '</span>' : ''; }
+  function lundiDe(iso) { const d = new Date(iso + 'T12:00:00'); const j = (d.getDay() + 6) % 7; return addDays(iso, -j); }
+
+  /* ---------- Recherche avec suggestions : on tape, les chantiers qui correspondent s'affichent dessous, un clic choisit ----------
+   * opts.items() → [{ titre, sous, texte, groupe, toujours }] ; opts.choisir(item) ; opts.toutAuFocus : liste complète sans rien taper */
+  function suggestions(input, opts) {
+    const box = document.createElement('div');
+    box.className = 'loupe-res';
+    box.setAttribute('role', 'listbox');
+    box.hidden = true;
+    input.parentElement.appendChild(box);
+    input.setAttribute('autocomplete', 'off');
+    input.setAttribute('role', 'combobox');
+    input.setAttribute('aria-expanded', 'false');
+    let liste = [], actif = -1;
+    const fermer = () => { box.hidden = true; actif = -1; input.setAttribute('aria-expanded', 'false'); };
+    const surligner = () => box.querySelectorAll('[data-i]').forEach((el) => {
+      el.classList.toggle('actif', Number(el.dataset.i) === actif);
+      if (Number(el.dataset.i) === actif) el.scrollIntoView({ block: 'nearest' });
+    });
+    const montrer = () => {
+      const mots = motsDe(opts.requete ? opts.requete() : input.value);
+      if (!mots.length && !opts.toutAuFocus) { fermer(); return; }
+      liste = opts.items().filter((it) => it.toujours || mots.every((m) => it.texte.indexOf(m) >= 0));
+      const vrais = liste.filter((it) => !it.toujours).length;
+      let groupe = null;
+      box.innerHTML = (vrais ? '' : '<div class="loupe-vide">Aucun chantier ne correspond.</div>') +
+        liste.slice(0, opts.max || 60).map((it, i) => {
+          const titre = it.groupe && it.groupe !== groupe ? '<div class="loupe-groupe">' + esc(it.groupe) + '</div>' : '';
+          groupe = it.groupe || groupe;
+          return titre + '<div class="loupe-item" role="option" data-i="' + i + '"><span><strong>' + esc(it.titre) + '</strong>' +
+            (it.sous ? '<small>' + esc(it.sous) + '</small>' : '') + '</span>' + (it.fin || '') + '</div>';
+        }).join('') + (vrais > (opts.max || 60) ? '<div class="loupe-vide">… et ' + (vrais - (opts.max || 60)) + ' autres : précisez la recherche.</div>' : '');
+      actif = mots.length && vrais ? 0 : -1;
+      box.hidden = false;
+      input.setAttribute('aria-expanded', 'true');
+      surligner();
+    };
+    const choisir = (i) => { const it = liste[i]; if (!it) return; fermer(); opts.choisir(it); };
+    input.addEventListener('input', montrer);
+    input.addEventListener('focus', () => { if (opts.toutAuFocus || input.value) montrer(); });
+    input.addEventListener('blur', () => setTimeout(fermer, 150));
+    input.addEventListener('keydown', (ev) => {
+      if (box.hidden) { if (ev.key === 'ArrowDown') montrer(); return; }
+      const n = Math.min(liste.length, opts.max || 60);
+      if (ev.key === 'ArrowDown') { actif = Math.min(n - 1, actif + 1); surligner(); ev.preventDefault(); }
+      else if (ev.key === 'ArrowUp') { actif = Math.max(0, actif - 1); surligner(); ev.preventDefault(); }
+      else if (ev.key === 'Enter') { if (actif >= 0) { choisir(actif); ev.preventDefault(); } }
+      else if (ev.key === 'Escape') fermer();
+    });
+    // mousedown : garder le champ actif pendant le clic (sinon la liste se ferme avant)
+    box.addEventListener('mousedown', (ev) => ev.preventDefault());
+    box.addEventListener('click', (ev) => { const el = ev.target.closest('[data-i]'); if (el) choisir(Number(el.dataset.i)); });
+  }
+  /** Suggestions tirées des cartes d'une liste de chantiers : un clic ouvre le chantier */
+  function suggestionsCartes(input, selecteur) {
+    suggestions(input, {
+      items: () => Array.from(document.querySelectorAll(selecteur)).map((c) => ({
+        titre: (c.querySelector('.t') || c.querySelector('a') || c).textContent.trim(),
+        sous: Array.from(c.querySelectorAll('.when')).map((x) => x.textContent.trim()).join(' · '),
+        texte: c.dataset.texte || c.dataset.cherche || '',
+        lien: c.getAttribute('href') || (c.querySelector('a') || {}).getAttribute && c.querySelector('a').getAttribute('href'),
+        fin: '<span class="muted small">' + ((c.querySelector('.progress-line strong') || {}).textContent || '') + '</span>'
+      })),
+      choisir: (it) => { if (it.lien) location.hash = it.lien; }
+    });
+  }
+
+  /* ---------- Filtres et tri des listes de chantiers (écran admin « Chantiers » et écran technicien) ----------
+   * Chaque carte porte ses infos dans des attributs data-f… ; les filtres se cumulent et sont gardés
+   * pendant la connexion (S.filtres), puis repartent à zéro au prochain chargement de l'appli. */
+  const FILTRES = ['periode', 'commune', 'zone', 'client', 'tech', 'etat', 'av', 'alerte'];
+  const communeDe = (d) => { const m = String(d.lieu || '').match(/\b\d{5}\s+([^,]+?)\s*$/); return m ? m[1].trim() : ''; };
+  /** Premier et dernier jour du chantier (interventions, sinon dates du dossier) */
+  function bornesChantier(d) {
+    const its = interventionsDe(d.id);
+    if (its.length) {
+      const jours = its.flatMap(joursPeriode).map((j) => j.date).sort();
+      return [jours[0], jours[jours.length - 1]];
+    }
+    const deb = d.dateDebut || '';
+    return [deb, d.dateFin && d.dateFin >= deb ? d.dateFin : deb];
+  }
+  /** Attributs de filtre d'une carte */
+  function attrsFiltre(d, fini) {
+    const b = bornesChantier(d);
+    const techs = (d.techniciens || '').split(',').filter(Boolean);
+    const av = Number(d.avancement) || 0;
+    const etat = d.etape === 'facture' ? 'facture' : d.etape === 'termine' ? 'termine' : d.etape === 'en_cours' ? 'en_cours' : 'planifie';
+    const alertes = [mod('discussion') && (S.data.nonLus || {})[d.id] ? 'messages' : '',
+      mod('materiel') && S.data.commandes.some((c) => c.dossierId === d.id && !passee(c)) ? 'materiel' : '',
+      !b[0] ? 'sansdate' : '', !techs.length ? 'sanstech' : ''].filter(Boolean).join(' ');
+    const a = { debut: b[0], fin: b[1], commune: sansAccent(communeDe(d)), zone: d.zone || '', client: sansAccent(nomClient(d)),
+      techs: techs.join(','), etat, av: av >= 100 ? '100' : av > 0 ? 'encours' : '0', alertes, avn: av, fini: fini ? '1' : '' };
+    return Object.keys(a).map((k) => ' data-f' + k + '="' + esc(a[k]) + '"').join('');
+  }
+  /** Bandeau de filtres (listes construites à partir des chantiers de l'écran) */
+  function barreFiltres(cle, dossiers) {
+    const f = (S.filtres = S.filtres || {})[cle] = S.filtres[cle] || {};
+    const uniques = (fn) => Array.from(new Map(dossiers.map((d) => [sansAccent(fn(d)), fn(d)]).filter((x) => x[0])).entries())
+      .sort((a, b) => a[0].localeCompare(b[0])).map((x) => [x[0], x[1]]);
+    const zones = Array.from(new Set(dossiers.map((d) => d.zone).filter(Boolean))).sort().map((z) => [z, z === 'GD' ? 'Grand déplacement' : 'Zone ' + z]);
+    const sel = (nom, lib, opts) => '<label class="field filtre"><span>' + lib + '</span><select data-filtre="' + nom + '"><option value="">Tous</option>' +
+      opts.map((o) => '<option value="' + esc(o[0]) + '"' + (f[nom] === o[0] ? ' selected' : '') + '>' + esc(o[1]) + '</option>').join('') + '</select></label>';
+    const actifs = FILTRES.filter((k) => f[k]).length;
+    return '<details class="card filtres" id="' + cle + '-filtrage"' + (actifs || f.ouvert ? ' open' : '') + '><summary>Filtres et tri' +
+      ' <span class="pill' + (actifs ? ' orange' : '') + '" data-filtres-nb>' + (actifs ? actifs + ' actif' + (actifs > 1 ? 's' : '') : 'aucun') + '</span>' +
+      ' <span class="muted small" data-filtres-compte></span></summary>' +
+      '<div class="filtres-grille">' +
+      sel('periode', 'Période', [['semaine', 'Cette semaine'], ['mois', 'Ce mois-ci'], ['moisprochain', 'Le mois prochain'], ['avenir', 'À venir'], ['passes', 'Passés'], ['perso', 'Dates au choix…']]) +
+      '<label class="field filtre" data-perso' + (f.periode === 'perso' ? '' : ' hidden') + '><span>Du</span><input type="date" data-filtre="du" value="' + esc(f.du || '') + '"></label>' +
+      '<label class="field filtre" data-perso' + (f.periode === 'perso' ? '' : ' hidden') + '><span>Au</span><input type="date" data-filtre="au" value="' + esc(f.au || '') + '"></label>' +
+      sel('commune', 'Commune', uniques(communeDe)) +
+      (dossiers.some((d) => d.zone) ? sel('zone', 'Zone de trajet', zones) : '') +
+      sel('client', 'Client', uniques(nomClient)) +
+      sel('tech', 'Technicien', techniciens().map((u) => [u.email, u.nom || u.email]).concat([['aucun', 'Sans technicien']])) +
+      sel('etat', 'État', [['planifie', 'Planifié'], ['en_cours', 'En cours'], ['termine', 'Terminé (à facturer)'], ['facture', 'Facturé']]) +
+      sel('av', 'Avancement', [['0', 'Pas commencé (0 %)'], ['encours', 'En cours (1 à 99 %)'], ['100', 'Fini (100 %)']]) +
+      sel('alerte', 'À surveiller', [mod('discussion') ? ['messages', 'Messages non lus'] : null, mod('materiel') ? ['materiel', 'Matériel demandé'] : null,
+        ['sansdate', 'Sans date'], ['sanstech', 'Sans technicien']].filter(Boolean)) +
+      '<label class="field filtre"><span>Trier par</span><select data-filtre="tri">' +
+      [['', 'Ordre habituel'], ['date', 'Date : la plus proche d\'abord'], ['date-desc', 'Date : la plus récente d\'abord'], ['commune', 'Commune (A → Z)'],
+        ['client', 'Client (A → Z)'], ['av', 'Avancement : le moins avancé d\'abord'], ['av-desc', 'Avancement : le plus avancé d\'abord']]
+        .map((o) => '<option value="' + o[0] + '"' + ((f.tri || '') === o[0] ? ' selected' : '') + '>' + o[1] + '</option>').join('') + '</select></label>' +
+      '</div><div class="actions" style="margin-top:4px"><button type="button" class="btn small" data-filtres-effacer>Effacer les filtres</button></div></details>';
+  }
+  const filtresDe = (cle) => ((S.filtres || {})[cle]) || {};
+  /** Un filtre qui vise les chantiers terminés les fait apparaître, même masqués */
+  const filtresElargissent = (f) => f.etat === 'termine' || f.etat === 'facture' || f.av === '100';
+  /** Bornes de la période choisie (dates ISO), ou null */
+  function periodeDe(f) {
+    const t = today();
+    const lundi = lundiDe(t);
+    const debMois = t.slice(0, 8) + '01';
+    const moisSuiv = (iso) => { const d = new Date(iso + 'T12:00:00'); d.setMonth(d.getMonth() + 1, 1); return isoLocal(d); };
+    switch (f.periode) {
+      case 'semaine': return [lundi, addDays(lundi, 6)];
+      case 'mois': return [debMois, addDays(moisSuiv(debMois), -1)];
+      case 'moisprochain': { const m = moisSuiv(debMois); return [m, addDays(moisSuiv(m), -1)]; }
+      case 'avenir': return [addDays(t, 1), '9999-12-31'];
+      case 'passes': return ['0000-01-01', addDays(t, -1)];
+      case 'perso': return f.du || f.au ? [f.du || '0000-01-01', f.au || '9999-12-31'] : null;
+      default: return null;
+    }
+  }
+  /** La carte passe-t-elle les filtres ? */
+  function passeFiltres(c, f) {
+    const x = c.dataset;
+    const per = periodeDe(f);
+    if (per) {
+      if (!x.fdebut) return false;
+      // « À venir » : commence après aujourd'hui ; « Passés » : fini avant aujourd'hui ; sinon le chantier chevauche la période
+      if (f.periode === 'avenir' ? x.fdebut < per[0] : f.periode === 'passes' ? x.ffin > per[1] : (x.fdebut > per[1] || x.ffin < per[0])) return false;
+    }
+    if (f.commune && x.fcommune !== f.commune) return false;
+    if (f.zone && x.fzone !== f.zone) return false;
+    if (f.client && x.fclient !== f.client) return false;
+    if (f.tech && (f.tech === 'aucun' ? x.ftechs !== '' : x.ftechs.split(',').indexOf(f.tech) < 0)) return false;
+    if (f.etat && x.fetat !== f.etat) return false;
+    if (f.av && x.fav !== f.av) return false;
+    if (f.alerte && x.falertes.split(' ').indexOf(f.alerte) < 0) return false;
+    return true;
+  }
+  /** Trie les cartes de chaque groupe ; « Ordre habituel » remet l'ordre d'origine */
+  function trierCartes(conteneurs, tri) {
+    const cleTri = {
+      date: (c) => c.dataset.fdebut || '9999', 'date-desc': (c) => c.dataset.ffin || '',
+      commune: (c) => c.dataset.fcommune || '~', client: (c) => c.dataset.fclient || '~',
+      av: (c) => Number(c.dataset.favn), 'av-desc': (c) => Number(c.dataset.favn)
+    }[tri];
+    conteneurs.forEach((g) => {
+      const cartes = Array.from(g.querySelectorAll(':scope > .terrain-card'));
+      cartes.forEach((c, i) => { if (c.dataset.ordre === undefined) c.dataset.ordre = i; });
+      cartes.sort((a, b) => {
+        if (!cleTri) return a.dataset.ordre - b.dataset.ordre;
+        const ka = cleTri(a), kb = cleTri(b);
+        const r = ka < kb ? -1 : ka > kb ? 1 : a.dataset.ordre - b.dataset.ordre;
+        return tri === 'date-desc' || tri === 'av-desc' ? -r : r;
+      }).forEach((c) => g.appendChild(c));
+    });
+  }
+  /** Met à jour le bandeau (nombre de filtres actifs, chantiers trouvés) */
+  function majBandeau(cle, n) {
+    const b = $('#' + cle + '-filtrage');
+    if (!b) return;
+    const actifs = FILTRES.filter((k) => filtresDe(cle)[k]).length;
+    const nb = b.querySelector('[data-filtres-nb]');
+    nb.textContent = actifs ? actifs + ' actif' + (actifs > 1 ? 's' : '') : 'aucun';
+    nb.classList.toggle('orange', !!actifs);
+    b.querySelector('[data-filtres-compte]').textContent = '· ' + n + ' chantier' + (n > 1 ? 's' : '');
+  }
+  function brancherFiltres(cle, refiltrer) {
+    const b = $('#' + cle + '-filtrage');
+    if (!b) return;
+    const f = S.filtres[cle];
+    b.ontoggle = () => { f.ouvert = b.open; };
+    b.querySelectorAll('[data-filtre]').forEach((el) => {
+      el.onchange = () => {
+        f[el.dataset.filtre] = el.value;
+        if (el.dataset.filtre === 'periode') b.querySelectorAll('[data-perso]').forEach((x) => { x.hidden = el.value !== 'perso'; });
+        refiltrer();
+      };
+    });
+    b.querySelector('[data-filtres-effacer]').onclick = () => {
+      FILTRES.concat(['du', 'au', 'tri']).forEach((k) => { delete f[k]; });
+      b.querySelectorAll('[data-filtre]').forEach((el) => { el.value = ''; });
+      b.querySelectorAll('[data-perso]').forEach((x) => { x.hidden = true; });
+      refiltrer();
+    };
+  }
+
   function vueTerrain() {
-    const moi = S.data.user.email;
-    const ds = S.data.dossiers.filter((d) => ouvert(d) && (['planifie', 'en_cours'].indexOf(d.etape) >= 0 || (d.dateDebut && ['commande', 'materiel'].indexOf(d.etape) >= 0)))
+    // Un chantier à 100 % compte comme terminé dans cette liste, même s'il n'est pas encore passé « À facturer »
+    const a100 = (d) => (Number(d.avancement) || 0) >= 100;
+    const enCours = S.data.dossiers.filter((d) => ouvert(d) && !a100(d) && (['planifie', 'en_cours'].indexOf(d.etape) >= 0 || (d.dateDebut && ['commande', 'materiel'].indexOf(d.etape) >= 0)))
       .sort((a, b) => ((a.dateDebut || 'z') < (b.dateDebut || 'z') ? -1 : 1));
-    const miens = ds.filter((d) => (d.techniciens || '').split(',').indexOf(moi) >= 0);
-    const autres = ds.filter((d) => miens.indexOf(d) < 0);
-    const carte = (d) => '<a class="terrain-card" href="#/terrain/' + d.id + '"><div class="t">' + esc(nomChantier(d)) + '</div>' +
-      '<div class="when">' + (datesChantier(d) || 'date à définir') + (d.lieu ? ' · ' + esc(d.lieu) : '') + '</div>' +
-      '<div class="progress-line"><div class="progress"><span style="width:' + (Number(d.avancement) || 0) + '%"></span></div><strong>' + (Number(d.avancement) || 0) + ' %</strong></div></a>';
-    return '<div class="page-head"><div><h1>Infos chantiers</h1><p>Touchez un chantier pour noter l\'avancement.</p></div></div>' +
-      (miens.length ? miens.map(carte).join('') : (autres.length ? '' : vide('Aucun chantier planifié pour l\'instant.'))) +
-      (autres.length ? '<h2 class="section-title">' + (miens.length ? 'Autres chantiers' : 'Chantiers planifiés') + '</h2>' + autres.map(carte).join('') : '');
+    // Chantiers terminés (à 100 %, à facturer ou facturés) : masqués par défaut, du plus récent au plus ancien
+    const finDe = (d) => d.dateFinChantier || d.dateCloture || d.dateFin || '';
+    const termines = S.data.dossiers.filter((d) => ((d.etape === 'termine' || d.etape === 'facture') && (d.dateDebut || d.dateFinChantier)) ||
+      (a100(d) && ['planifie', 'en_cours', 'commande', 'materiel'].indexOf(d.etape) >= 0 && ouvert(d)))
+      .sort((a, b) => (finDe(a) > finDe(b) ? -1 : 1));
+    const miens = enCours.filter((d) => (d.techniciens || '').split(',').indexOf(moi()) >= 0);
+    const autres = enCours.filter((d) => miens.indexOf(d) < 0);
+    const carte = (d) => {
+      const fini = d.etape === 'termine' || d.etape === 'facture' || a100(d);
+      const dem = mod('materiel') ? S.data.commandes.filter((c) => c.dossierId === d.id && !passee(c)).length : 0;
+      const texte = sansAccent([nomChantier(d), nomClient(d), d.lieu, d.chantier, d.numCommande, d.numDevis,
+        (d.techniciens || '').split(',').filter(Boolean).map(nomUser).join(' ')].join(' '));
+      return '<a class="terrain-card" href="#/terrain/' + d.id + '" data-texte="' + esc(texte) + '"' + attrsFiltre(d, fini) + '><div class="t">' + esc(nomChantier(d)) + '</div>' +
+        '<div class="when">' + (fini ? (d.etape === 'facture' ? 'Facturé' : d.etape === 'termine' ? 'Terminé' : 'À 100 %') + (finDe(d) ? ' le ' + fr(finDe(d)) : '') : (datesChantier(d) || 'date à définir')) + (d.lieu ? ' · ' + esc(d.lieu) : '') + '</div>' +
+        (d.zone || dem || (S.data.nonLus || {})[d.id] || fini ? '<div style="margin:-4px 0 10px">' + (fini ? pillEtape(d) + ' ' : '') + pillMessages(d.id) + ' ' + pillZone(d.zone, d.distanceKm) + (dem ? ' <span class="pill orange">' + dem + ' demande(s) de matériel</span>' : '') + '</div>' : '') +
+        '<div class="progress-line"><div class="progress"><span style="width:' + (Number(d.avancement) || 0) + '%"></span></div><strong>' + (Number(d.avancement) || 0) + ' %</strong></div></a>';
+    };
+    const voir = !!S.terrainTermines;
+    return '<div class="page-head"><div><h1>Infos chantiers</h1><p>Touchez un chantier pour noter l\'avancement.</p></div>' +
+      (termines.length ? '<div class="actions"><button type="button" class="btn' + (voir ? ' primary' : '') + '" id="terrain-termines" aria-pressed="' + voir + '">' +
+        (voir ? 'Masquer' : 'Afficher') + ' les chantiers terminés (' + termines.length + ')</button></div>' : '') + '</div>' +
+      '<div class="loupe" style="margin-bottom:16px"><svg class="loupe-ico" width="20" height="20" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7" fill="none" stroke="currentColor" stroke-width="2"/><path d="M20 20l-4-4" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>' +
+      '<input type="search" id="terrain-q" placeholder="Rechercher un chantier : client, commune, technicien, n° de devis…" aria-label="Rechercher un chantier" autocomplete="off" value="' + esc(S.terrainQ || '') + '"></div>' +
+      barreFiltres('terrain', enCours.concat(termines)) +
+      '<div id="terrain-liste">' +
+      (miens.length ? '<div class="terrain-groupe"><h2 class="section-title" style="margin-top:0">Mes chantiers</h2>' + miens.map(carte).join('') + '</div>' : '') +
+      (autres.length ? '<div class="terrain-groupe"><h2 class="section-title"' + (miens.length ? '' : ' style="margin-top:0"') + '>' + (miens.length ? 'Autres chantiers' : 'Chantiers en cours et planifiés') + '</h2>' + autres.map(carte).join('') + '</div>' : '') +
+      (termines.length ? '<div class="terrain-groupe" data-groupe="termines"><h2 class="section-title">Chantiers terminés</h2>' + termines.map(carte).join('') + '</div>' : '') +
+      '</div>' +
+      '<p class="muted small" id="terrain-vide" hidden>' + (enCours.length || termines.length ? 'Aucun chantier ne correspond.' : 'Aucun chantier planifié pour l\'instant.') + '</p>';
+  }
+  /** Liste des chantiers : recherche à plusieurs mots ; les terminés n'apparaissent que sur demande (la recherche les inclut) */
+  function filtrerTerrain() {
+    const mots = motsDe(S.terrainQ || '');
+    const f = filtresDe('terrain');
+    const voirFinis = S.terrainTermines || mots.length || filtresElargissent(f);
+    const groupes = Array.from(document.querySelectorAll('#terrain-liste .terrain-groupe'));
+    trierCartes(groupes, f.tri);
+    let n = 0;
+    groupes.forEach((g) => {
+      let vus = 0;
+      g.querySelectorAll('.terrain-card').forEach((c) => {
+        const ok = (!c.dataset.ffini || voirFinis) && mots.every((m) => c.dataset.texte.indexOf(m) >= 0) && passeFiltres(c, f);
+        c.hidden = !ok;
+        if (ok) vus++;
+      });
+      g.hidden = !vus;
+      n += vus;
+    });
+    majBandeau('terrain', n);
+    const v = $('#terrain-vide');
+    if (v) v.hidden = n > 0;
   }
 
   function vueTerrainChantier() {
@@ -1905,6 +2172,33 @@
   };
 
   function apresAffichage(page) {
+    if (page === '' && $('#chantiers-q')) {
+      $('#chantiers-q').oninput = (ev) => {
+        const mots = motsDe(ev.target.value);
+        let n = 0;
+        document.querySelectorAll('#chantiers-liste li').forEach((li) => {
+          li.hidden = !mots.every((m) => li.dataset.cherche.indexOf(m) >= 0);
+          if (!li.hidden) n++;
+        });
+        $('#chantiers-vide').hidden = n > 0;
+      };
+      suggestionsCartes($('#chantiers-q'), '#chantiers-liste li');
+    }
+    if (page === 'terrain' && $('#terrain-q')) {
+      const q = $('#terrain-q');
+      q.oninput = () => { S.terrainQ = q.value; filtrerTerrain(); };
+      suggestionsCartes(q, '#terrain-liste .terrain-card');
+      const b = $('#terrain-termines');
+      if (b) b.onclick = () => {
+        S.terrainTermines = !S.terrainTermines;
+        b.classList.toggle('primary', S.terrainTermines);
+        b.setAttribute('aria-pressed', String(S.terrainTermines));
+        b.textContent = (S.terrainTermines ? 'Masquer' : 'Afficher') + b.textContent.replace(/^(Masquer|Afficher)/, '');
+        filtrerTerrain();
+      };
+      brancherFiltres('terrain', filtrerTerrain);
+      filtrerTerrain();
+    }
     if (page === '') {
       const inp = $('#loupe');
       const box = $('#loupe-res');
