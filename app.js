@@ -260,7 +260,7 @@
       $('#app').hidden = false;
       enregistrerSW().then(rafraichirJeton).catch(() => {});
       if (!location.hash || location.hash === '#') {
-        location.hash = S.data.user.role === 'technicien' ? '#/terrain' : '#/';
+        location.hash = '#/';
       } else {
         afficher();
       }
@@ -290,7 +290,10 @@
       aPlanifier: dOuverts.filter((d) => ['commande', 'materiel'].indexOf(d.etape) >= 0 && !d.dateDebut).length,
       enCours: ds.filter((d) => d.etape === 'en_cours' && (Number(d.avancement) || 0) < 100).length,
       planifies: dOuverts.filter((d) => ['planifie', 'en_cours'].indexOf(d.etape) >= 0 || (d.dateDebut && ['commande', 'materiel'].indexOf(d.etape) >= 0)).length,
-      factures: fs.filter((f) => f.faite !== 'oui' && parId(f.dossierId)).length
+      factures: fs.filter((f) => f.faite !== 'oui' && parId(f.dossierId)).length,
+      conges: (S.data.conges || []).filter((x) => x.statut === 'demande').length,
+      jourNonDeclare: !(S.data.pointages || []).some((p) => p.email === S.data.user.email && p.date === today()) && jourTravaille(today()) &&
+        !congeDuJour(S.data.user.email, today())
     };
   }
 
@@ -302,6 +305,12 @@
     const u = S.data.user;
     $('#nav').innerHTML =
       '<div class="nav-brand"><img src="logo-kalisud.svg" alt="Kalisud – menuiserie alu &amp; pvc"><span>Suivi des affaires</span></div>' +
+      (!estAdmin()
+        ? lien('#/', 'Tableau de bord') + lien('#/journee', 'Ma journée', c.jourNonDeclare ? '!' : '', true) + lien('#/conges', 'Mes absences') +
+          lien('#/terrain', 'Infos chantiers') + lien('#/trajets', 'Mes trajets (PDF)') + lien('#/telephone', 'Mon téléphone') +
+          '<div class="nav-user">' + esc(u.nom || u.email) + '<br><button type="button" data-act="logout">Se déconnecter</button>' +
+          '<div style="margin-top:10px;font-size:11px;opacity:.6">par So Conseiller</div></div>'
+        : '') + (!estAdmin() ? '' :
       lien('#/', 'Tableau de bord') +
       lien('#/devis', 'Devis à faire', c.devis, c.devisRetard) +
       lien('#/relances', 'Relances clients', c.relancesDues || '', c.relancesDues) +
@@ -311,10 +320,13 @@
       lien('#/archives', 'Archives') +
       '<div class="nav-sep"></div>' +
       lien('#/terrain', 'Infos chantiers') +
+      lien('#/equipe', 'Équipe et présences') +
+      lien('#/conges', 'Congés et absences', c.conges, c.conges) +
+      lien('#/trajets', 'Trajets (PDF)') +
       lien('#/telephone', 'Mon téléphone') +
-      (estAdmin() ? lien('#/reglages', 'Réglages') : '') +
+      lien('#/reglages', 'Réglages') +
       '<div class="nav-user">' + esc(u.nom || u.email) + '<br><button type="button" data-act="logout">Se déconnecter</button>' +
-      '<div style="margin-top:10px;font-size:11px;opacity:.6">par So Conseiller</div></div>';
+      '<div style="margin-top:10px;font-size:11px;opacity:.6">par So Conseiller</div></div>');
   }
 
   function fermerMenu() {
@@ -334,7 +346,11 @@
     try {
       let html;
       switch (parts[0] || '') {
-        case '': html = vueAccueil(); break;
+        case '': html = estAdmin() ? vueAccueil() : vueTableauTech(); break;
+        case 'journee': html = vueJournee(parts[1], parts[2] ? decodeURIComponent(parts[2]) : ''); break;
+        case 'conges': html = vueConges(); break;
+        case 'trajets': html = vueTrajets(); break;
+        case 'equipe': html = estAdmin() ? vueEquipe(parts[1]) : '<div class="empty">Réservé aux administrateurs.</div>'; break;
         case 'devis': html = vueDevis(); break;
         case 'relances': html = vueRelances(); break;
         case 'commandes': html = vueCommandes(); break;
@@ -604,7 +620,8 @@
         '<div class="progress-line"><div class="progress"><span style="width:' + (Number(d.avancement) || 0) + '%"></span></div>' + (Number(d.avancement) || 0) + ' %</div></li>').join('') + '</ul>' +
         '<p class="muted small" id="chantiers-vide" hidden>Aucun chantier ne correspond.</p>'
         : '<p class="muted small">Aucun chantier planifié.</p>') + '</div>' +
-      '</div>';
+      '</div>' +
+      '<div style="margin-top:16px">' + carteEquipeJour() + '</div>';
   }
 
   /* ================================================================
@@ -997,8 +1014,115 @@
   const passee = (c) => c.statut !== 'demandee';
   const techniciens = () => (S.data.users || []).filter((u) => u.role === 'technicien' && u.actif !== 'non');
   const pillMessages = () => '';
-  function pillZone(z) { return z ? '<span class="zone">' + (z === 'GD' ? 'Grand déplacement' : 'Zone ' + esc(z)) + '</span>' : ''; }
-  function lundiDe(iso) { const d = new Date(iso + 'T12:00:00'); const j = (d.getDay() + 6) % 7; return addDays(iso, -j); }
+  const totalNonLus = () => 0;
+  const carteMessages = () => '';
+  const carteNotifs = () => '';
+  const prenom = (email) => String(nomUser(email) || '').split(' ')[0];
+  function pillZone(z, km) {
+    if (!z) return '';
+    return '<span class="zone' + (z === 'GD' ? ' gd' : '') + '">' + (z === 'GD' ? 'Grand déplacement' : 'Zone ' + esc(z)) + '</span>' +
+      (km !== undefined && km !== '' ? ' <span class="muted small">' + String(km).replace('.', ',') + ' km</span>' : '');
+  }
+  /** Zones du réglage « 1A:5,1B:10,2:20… » → [{ nom, min, max }] (même lecture que le programme Google) */
+  function zonesTrajet() {
+    const out = [];
+    String(S.data.reglages.zones || '1A:5,1B:10,2:20,3:30,4:40,5:50').split(',').forEach((x, i) => {
+      const p = String(x).trim().split(':');
+      if (!p[0]) return;
+      out.push({ nom: p.length > 1 ? p[0].trim().toUpperCase() : String(i + 1), min: out.length ? out[out.length - 1].max : 0, max: Number(String(p.length > 1 ? p[1] : p[0]).trim().replace(',', '.')) });
+    });
+    return out;
+  }
+  function libZone(z) {
+    const zs = zonesTrajet();
+    if (z === 'GD') return 'Grand déplacement (plus de ' + (zs.length ? zs[zs.length - 1].max : 0) + ' km)';
+    const t = zs.find((x) => x.nom === z);
+    return t ? 'Zone ' + t.nom + ' (' + nb(t.min) + ' à ' + nb(t.max) + ' km)' : 'Zone ' + z;
+  }
+  /** Lien WhatsApp avec un message déjà écrit (envoi par la personne, gratuit) */
+  function lienWhatsApp(tel, texte) {
+    let n = String(tel || '').replace(/[^\d+]/g, '');
+    if (!n) return '';
+    if (n.indexOf('+') === 0) n = n.slice(1); else if (n.indexOf('00') === 0) n = n.slice(2); else if (n.indexOf('0') === 0) n = '33' + n.slice(1);
+    return 'https://wa.me/' + n + (texte ? '?text=' + encodeURIComponent(texte) : '');
+  }
+  const btnWhatsApp = (email, texte) => {
+    const u = (S.data.users || []).find((x) => x.email === email);
+    const l = u && lienWhatsApp(u.telephone, texte);
+    return l ? '<a class="btn ghost small wa" href="' + l + '" target="_blank" rel="noopener" title="Écrire à ' + esc(u.nom || u.email) + ' sur WhatsApp">WhatsApp</a>' : '';
+  };
+
+  /** Jours fériés en France (même calcul que le programme Google) */
+  const FERIES = {};
+  function feries(an) {
+    if (FERIES[an]) return FERIES[an];
+    const a = an % 19, b = Math.floor(an / 100), c = an % 100, d = Math.floor(b / 4), e = b % 4, f = Math.floor((b + 8) / 25);
+    const g = Math.floor((b - f + 1) / 3), h = (19 * a + b - d - g + 15) % 30, i = Math.floor(c / 4), k = c % 4;
+    const l = (32 + 2 * e + 2 * i - h - k) % 7, m = Math.floor((a + 11 * h + 22 * l) / 451);
+    const mois = Math.floor((h + l - 7 * m + 114) / 31), jour = ((h + l - 7 * m + 114) % 31) + 1;
+    const paques = an + '-' + String(mois).padStart(2, '0') + '-' + String(jour).padStart(2, '0');
+    const out = {};
+    ['01-01', '05-01', '05-08', '07-14', '08-15', '11-01', '11-11', '12-25'].forEach((md) => { out[an + '-' + md] = true; });
+    [1, 39, 50].forEach((n) => { out[addDays(paques, n)] = true; });
+    return (FERIES[an] = out);
+  }
+  function jourTravaille(iso) {
+    const js = new Date(iso + 'T12:00:00').getDay();
+    if (joursOuvresListe().indexOf(js) < 0 || feries(Number(iso.slice(0, 4)))[iso]) return false;
+    return !String(S.data.reglages.joursNonTravailles || '').split(',').map((x) => x.trim()).filter(Boolean)
+      .some((x) => { const p = x.split('/'); return iso >= p[0].trim() && iso <= (p[1] || p[0]).trim(); });
+  }
+
+  /* ================================================================
+   * ÉQUIPE : PRÉSENCES, TRAJETS, CONGÉS (repris de l'appli de base)
+   * ================================================================ */
+  const motifsAbsence = () => String(S.data.reglages.motifsAbsence || '').split(',').map((x) => x.trim()).filter(Boolean);
+  const LIB_STATUT_CONGE = { demande: ['En attente', 'amber'], accepte: ['Validée', 'green'], refuse: ['Refusée', 'red'] };
+  const pillConge = (c) => '<span class="pill ' + LIB_STATUT_CONGE[c.statut][1] + '">' + LIB_STATUT_CONGE[c.statut][0] + '</span>';
+  function periodeConge(c) {
+    const cr = (x) => (x && x !== 'journee' ? ' (' + LIB_CRENEAU[x].toLowerCase() + ')' : '');
+    if (c.dateDebut === c.dateFin) return 'le ' + fr(c.dateDebut, true) + cr(c.creneauDebut);
+    return 'du ' + fr(c.dateDebut, true) + cr(c.creneauDebut) + ' au ' + fr(c.dateFin, true) + cr(c.creneauFin);
+  }
+  /** Congé validé ce jour-là (journée entière ou demi-journée) */
+  const congeDuJour = (email, date) => (S.data.conges || []).find((c) => c.email === email && c.statut === 'accepte' && c.dateDebut <= date && c.dateFin >= date);
+  const pointageDe = (email, date) => (S.data.pointages || []).find((p) => p.email === email && p.date === date);
+  const lieuxDe = (p) => { try { return JSON.parse(p.lieux || '[]'); } catch (e) { return []; } };
+  function resumePointage(p) {
+    if (!p) return '';
+    if (p.statut === 'absent') return '<span class="pill grey">Absent</span> ' + esc(p.motif || '');
+    return '<span class="ok-dot">✓</span> ' + lieuxDe(p).map((l) => esc(l.libelle || '') + (l.heures ? ' <span class="muted small">' + nb(Number(l.heures)) + ' h</span>' : '')).join(', ') + ' ' + pillZone(p.zone);
+  }
+  /** Chantiers prévus ce jour-là pour cette personne (planning) */
+  function chantiersPrevus(email, date) {
+    return S.data.dossiers.filter((d) => interventionsDe(d.id).some((x) =>
+      String(x.techniciens || d.techniciens || '').split(',').indexOf(email) >= 0 && joursPeriode(x).some((j) => j.date === date)));
+  }
+  function lundiDe(iso) {
+    const p = iso.split('-').map(Number);
+    const d = new Date(p[0], p[1] - 1, p[2], 12);
+    const n = (d.getDay() + 6) % 7;
+    return addDays(iso, -n);
+  }
+
+  function carteEquipeJour() {
+    const t = today();
+    const techs = techniciens();
+    if (!techs.length) return '<div class="card"><h2>Équipe aujourd\'hui</h2><p class="muted small">Ajoutez les techniciens dans les réglages.</p></div>';
+    const conges = mod('conges') ? (S.data.conges || []).filter((c) => c.statut === 'demande').length : 0;
+    if (!mod('presences')) return conges ? '<div class="card"><h2>Absences</h2><p style="margin:0"><a href="#/conges">' + conges + ' demande(s) d\'absence à valider</a></p></div>' : '';
+    return '<div class="card"><h2>Équipe aujourd\'hui <span><a class="btn ghost" href="#/equipe">Voir la semaine</a></span></h2><ul class="mini-list">' +
+      techs.map((u) => {
+        const p = pointageDe(u.email, t);
+        const cg = congeDuJour(u.email, t);
+        const prevus = chantiersPrevus(u.email, t);
+        const etat = p ? resumePointage(p) : cg ? '<span class="pill grey">' + esc(cg.motif) + '</span>'
+          : '<span class="muted">Pas encore déclaré</span>' + (prevus.length ? ' <span class="muted small">· prévu : ' + prevus.map((d) => esc(nomChantier(d))).join(', ') + '</span>' : '');
+        return '<li><span><strong>' + esc(u.nom || u.email) + '</strong></span><span style="text-align:right">' + etat + '</span></li>';
+      }).join('') + '</ul>' +
+      (conges ? '<p style="margin:10px 0 0"><a href="#/conges">' + conges + ' demande(s) d\'absence à valider</a></p>' : '') + '</div>';
+  }
+
 
   /* ---------- Recherche avec suggestions : on tape, les chantiers qui correspondent s'affichent dessous, un clic choisit ----------
    * opts.items() → [{ titre, sous, texte, groupe, toujours }] ; opts.choisir(item) ; opts.toutAuFocus : liste complète sans rien taper */
@@ -1267,6 +1391,364 @@
     if (v) v.hidden = n > 0;
   }
 
+  function vueTableauTech() {
+    const t = today();
+    // Comme sur l'écran « Chantiers » : un chantier à 100 % compte comme terminé
+    const fini = (d) => d.etape === 'termine' || (Number(d.avancement) || 0) >= 100;
+    const enCours = S.data.dossiers.filter((d) => ouvert(d) && !fini(d) && (['planifie', 'en_cours'].indexOf(d.etape) >= 0 || (d.dateDebut && ['commande', 'materiel'].indexOf(d.etape) >= 0)));
+    const termines = S.data.dossiers.filter((d) => ouvert(d) && fini(d) && (d.etape === 'termine' || ['planifie', 'en_cours', 'commande', 'materiel'].indexOf(d.etape) >= 0));
+    const aLui = (d) => (d.techniciens || '').split(',').indexOf(moi()) >= 0;
+    const auJour = (d) => interventionsDe(d.id).some((x) => joursPeriode(x).some((j) => j.date === t));
+    const tri = (a, b) => (auJour(b) - auJour(a)) || (aLui(b) - aLui(a)) || ((a.dateDebut || 'z') < (b.dateDebut || 'z') ? -1 : 1);
+    const ajd = enCours.filter((d) => auJour(d) && aLui(d));
+    const nonLus = totalNonLus();
+    const demandes = S.data.commandes.filter((c) => !passee(c) && c.demandePar === (S.data.user.nom || S.data.user.email)).length;
+    const p = pointageDe(moi(), t);
+    const carte = (d) => {
+      const techs = (d.techniciens || '').split(',').filter(Boolean);
+      const texte = sansAccent([nomChantier(d), nomClient(d), d.lieu, d.numCommande, d.numDevis, techs.map(nomUser).join(' ')].join(' '));
+      const filtres = [aLui(d) ? 'miens' : '', auJour(d) ? 'jour' : '', (S.data.nonLus || {})[d.id] ? 'messages' : '', fini(d) ? 'termines' : 'encours'].join(' ');
+      return '<a class="terrain-card" href="#/terrain/' + d.id + '" data-texte="' + esc(texte) + '" data-filtres="' + filtres + '"' + attrsFiltre(d, fini(d)) + '>' +
+        '<div class="t">' + esc(nomChantier(d)) + (auJour(d) ? ' <span class="pill orange">Aujourd\'hui</span>' : '') + '</div>' +
+        '<div class="when">' + esc(nomClient(d)) + (d.lieu ? ' · ' + esc(d.lieu) : '') + '</div>' +
+        '<div class="when">' + (d.etape === 'termine' ? 'Terminé ' + fr(d.dateFinChantier) : fini(d) ? 'À 100 %' : (datesChantier(d) || 'date à définir')) +
+        (techs.length ? ' · ' + techs.map((e) => esc(prenom(e))).join(', ') : '') + '</div>' +
+        '<div style="margin:-4px 0 10px">' + pillMessages(d.id) + ' ' + pillZone(d.zone, d.distanceKm) + '</div>' +
+        '<div class="progress-line"><div class="progress"><span style="width:' + (Number(d.avancement) || 0) + '%"></span></div><strong>' + (Number(d.avancement) || 0) + ' %</strong></div></a>';
+    };
+    const tuile = (n, lib, filtre, alerte) => (filtre ? '<button type="button" data-techfiltre="' + filtre + '"' : '<div') + ' class="stat' + (alerte && n ? ' alert' : '') + '">' +
+      '<div class="n">' + n + '</div><div class="l">' + lib + '</div>' + (filtre ? '</button>' : '</div>');
+    return '<div class="page-head"><div><h1>Bonjour ' + esc(prenom(moi())) + '</h1><p>' + fr(t, true) + '</p></div></div>' +
+      (mod('presences') && !p && jourTravaille(t) && !congeDuJour(moi(), t) ? '<a class="note-orange" href="#/journee" style="display:block;text-decoration:none">📋 Ta journée n\'est pas encore déclarée. <strong>La remplir</strong></a>' : '') +
+      carteNotifs() + carteMessages() + '<div style="height:16px"></div>' +
+      '<div class="loupe" style="margin-bottom:16px"><input type="search" id="tech-q" placeholder="Rechercher un chantier : client, commune, n° de commande…" aria-label="Rechercher un chantier" autocomplete="off" value="' + esc(S.techQ || '') + '"></div>' +
+      '<div class="stats tech" id="tech-tuiles" style="margin-bottom:16px">' +
+      tuile(ajd.length, 'chantier(s) pour moi aujourd\'hui', 'jour', false) +
+      tuile(enCours.filter(aLui).length, 'mes chantiers en cours', 'miens', false) +
+      (mod('discussion') ? tuile(nonLus, 'message(s) non lu(s)', 'messages', true) : '') +
+      (mod('materiel') ? tuile(demandes, 'demande(s) de matériel en attente', '', false) : '') + '</div>' +
+      '<div class="actions" role="group" aria-label="Filtrer les chantiers" style="margin-bottom:12px" id="tech-filtres">' +
+      [['encours', 'En cours (' + enCours.length + ')'], ['miens', 'Les miens'], ['jour', 'Aujourd\'hui'], ['messages', 'Messages non lus'], ['termines', 'Terminés (' + termines.length + ')']]
+        .filter((f) => f[0] !== 'messages' || mod('discussion')).map((f) => '<button type="button" class="btn small' + ((S.techFiltre || 'encours') === f[0] ? ' primary' : '') + '" data-techfiltre="' + f[0] + '">' + f[1] + '</button>').join('') + '</div>' +
+      barreFiltres('tech', enCours.concat(termines)) +
+      '<div id="tech-liste">' + enCours.slice().sort(tri).map(carte).join('') + termines.map(carte).join('') + '</div>' +
+      '<p class="muted small" id="tech-vide" hidden>Aucun chantier ne correspond.</p>';
+  }
+  function filtrerTech() {
+    const mots = motsDe(S.techQ || '');
+    const f = S.techFiltre || 'encours';
+    const ff = filtresDe('tech');
+    trierCartes([$('#tech-liste')].filter(Boolean), ff.tri);
+    let n = 0;
+    document.querySelectorAll('#tech-liste .terrain-card').forEach((c) => {
+      const tags = c.dataset.filtres.split(' ');
+      // La recherche (et un filtre sur les chantiers terminés) porte sur tous les chantiers, terminés compris
+      const okFiltre = mots.length || filtresElargissent(ff) ? true : f === 'termines' ? tags.indexOf('termines') >= 0
+        : f === 'messages' ? tags.indexOf('messages') >= 0 : tags.indexOf('encours') >= 0 && (f === 'encours' || tags.indexOf(f) >= 0);
+      const ok = okFiltre && mots.every((m) => c.dataset.texte.indexOf(m) >= 0) && passeFiltres(c, ff);
+      c.hidden = !ok;
+      if (ok) n++;
+    });
+    majBandeau('tech', n);
+    const v = $('#tech-vide');
+    if (v) v.hidden = n > 0;
+  }
+
+
+  function vueJournee(dateParam, emailParam) {
+    const t = today();
+    const date = dateParam && /^\d{4}-\d{2}-\d{2}$/.test(dateParam) && dateParam <= t ? dateParam : t;
+    const email = estAdmin() && emailParam ? emailParam : moi();
+    const pourAutre = email !== moi();
+    const p = pointageDe(email, date);
+    const cg = congeDuJour(email, date);
+    const prevus = chantiersPrevus(email, date);
+    // Chantiers proposés : ni terminés ni à 100 % (sauf s'ils sont déjà choisis dans la journée enregistrée)
+    const dejaChoisis = p && p.statut === 'present' ? lieuxDe(p).map((l) => l.dossierId).filter(Boolean) : [];
+    const chantiers = S.data.dossiers.filter((d) => dejaChoisis.indexOf(d.id) >= 0 ||
+      (ouvert(d) && d.etape !== 'termine' && (Number(d.avancement) || 0) < 100 && (['planifie', 'en_cours'].indexOf(d.etape) >= 0 || d.dateDebut)))
+      .sort((a, b) => (nomChantier(a) < nomChantier(b) ? -1 : 1));
+    const texteDe = (d) => sansAccent([nomChantier(d), nomClient(d), d.lieu, d.chantier, d.numDevis, d.numCommande].join(' '));
+    // En tête : les chantiers inscrits dans l'agenda ce jour-là (les siens d'abord), puis ses autres chantiers, puis le reste
+    const auJour = (d) => interventionsDe(d.id).some((x) => joursPeriode(x).some((j) => j.date === date));
+    const aLui = (d) => (d.techniciens || '').split(',').indexOf(email) >= 0;
+    const groupeAgenda = chantiers.filter(auJour).sort((a, b) => aLui(b) - aLui(a));
+    const groupeMiens = chantiers.filter((d) => !auJour(d) && aLui(d));
+    const groupeAutres = chantiers.filter((d) => !auJour(d) && !aLui(d));
+    let lieux = p && p.statut === 'present' ? lieuxDe(p) : prevus.map((d) => ({ dossierId: d.id }));
+    if (!lieux.length) lieux = [{ dossierId: '' }];
+    const opt = (d, sel) => '<option value="' + d.id + '"' + (sel === d.id ? ' selected' : '') + '>' + esc(nomChantier(d)) + (d.lieu ? ' – ' + esc(d.lieu) : '') + '</option>';
+    // Avec une recherche, seuls les chantiers qui contiennent tous les mots restent (le chantier déjà choisi reste toujours)
+    const groupe = (lib, liste, sel, mots) => {
+      const l = liste.filter((d) => d.id === sel || (mots || []).every((m) => texteDe(d).indexOf(m) >= 0));
+      return l.length ? '<optgroup label="' + esc(lib) + '">' + l.map((d) => opt(d, sel)).join('') + '</optgroup>' : '';
+    };
+    const optionsChantier = (sel, mots) => {
+      const corps = groupe('Dans l\'agenda le ' + fr(date), groupeAgenda, sel, mots) +
+        groupe(estAdmin() && email !== moi() ? 'Ses autres chantiers' : 'Mes autres chantiers', groupeMiens, sel, mots) +
+        groupe('Autres chantiers', groupeAutres, sel, mots);
+      return '<option value="">' + (mots && mots.length ? (corps ? 'Choisir parmi les chantiers trouvés…' : 'Aucun chantier trouvé') : 'Choisir un chantier…') + '</option>' + corps +
+        '<option value="__autre"' + (sel === '__autre' ? ' selected' : '') + '>Autre lieu (dépôt, fournisseur…)</option>';
+    };
+    S.optionsJournee = optionsChantier;
+    // Pour la recherche à suggestions : chantiers dans l'ordre des groupes, puis « Autre lieu »
+    const enItem = (g) => (d) => ({ id: d.id, titre: nomChantier(d), sous: [nomClient(d) !== nomChantier(d) ? nomClient(d) : '', d.lieu].filter(Boolean).join(' · '), texte: texteDe(d), groupe: g });
+    S.itemsJournee = [].concat(
+      groupeAgenda.map(enItem('Dans l\'agenda le ' + fr(date))),
+      groupeMiens.map(enItem(estAdmin() && email !== moi() ? 'Ses autres chantiers' : 'Mes autres chantiers')),
+      groupeAutres.map(enItem('Autres chantiers')),
+      [{ id: '__autre', titre: 'Autre lieu (dépôt, fournisseur…)', sous: 'Taper l\'adresse ensuite', texte: '', toujours: true }]);
+    const nomDe = (id) => { const d = id && id !== '__autre' && parId(id); return d ? nomChantier(d) : id === '__autre' ? 'Autre lieu (dépôt, fournisseur…)' : ''; };
+    const ligneLieu = (l) => '<div class="lieu-ligne" data-lieu' + (l.lat && !l.dossierId ? ' data-lat="' + esc(l.lat) + '" data-lng="' + esc(l.lng) + '"' : '') + '>' +
+      '<div><div class="loupe loupe-petite"><svg class="loupe-ico" width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7" fill="none" stroke="currentColor" stroke-width="2"/><path d="M20 20l-4-4" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>' +
+      '<input type="search" name="lieu_q" placeholder="Taper le client, la commune… ou toucher pour la liste" aria-label="Chantier" autocomplete="off" value="' + esc(nomDe(l.dossierId || (l.libelle ? '__autre' : ''))) + '"></div>' +
+      '<select name="lieu_chantier" aria-label="Chantier" hidden>' + optionsChantier(l.dossierId || (l.libelle ? '__autre' : '')) + '</select>' +
+      '<input type="text" name="lieu_adresse" placeholder="Adresse ou commune du lieu" value="' + esc(!l.dossierId ? (l.libelle || '') : '') + '" style="margin-top:6px"' + (l.dossierId || !l.libelle ? ' hidden' : '') + '>' +
+      '<div class="lieu-temps"><select name="lieu_temps" aria-label="Temps passé">' +
+      [['journee', 'Toute la journée'], ['matin', 'Le matin'], ['apres_midi', 'L\'après-midi'], ['heures', 'Nombre d\'heures…']]
+        .map((o) => '<option value="' + o[0] + '"' + ((l.temps || 'journee') === o[0] ? ' selected' : '') + '>' + o[1] + '</option>').join('') + '</select>' +
+      '<input type="number" name="lieu_heures" min="0.5" max="14" step="0.5" inputmode="decimal" placeholder="Heures" value="' + esc(l.temps === 'heures' ? l.heures : '') + '"' + (l.temps === 'heures' ? '' : ' hidden') + ' aria-label="Nombre d\'heures"></div></div>' +
+      '<button type="button" class="btn ghost danger" data-retirer-lieu aria-label="Retirer ce lieu">✕</button></div>';
+    const hist = [];
+    for (let i = 0; i < 14; i++) {
+      const j = addDays(t, -i);
+      const pj = pointageDe(email, j);
+      const cj = congeDuJour(email, j);
+      const js = new Date(j + 'T12:00:00').getDay();
+      if (!pj && !cj && (js === 0 || js === 6)) continue;
+      hist.push('<li><span>' + fr(j, true) + '</span><span style="text-align:right">' +
+        (pj ? resumePointage(pj) : cj ? '<span class="pill grey">' + esc(cj.motif) + '</span>' : '<span class="ko-dot">Non déclaré</span>') +
+        (j !== date ? ' <a class="btn ghost small" href="#/journee/' + j + (pourAutre ? '/' + encodeURIComponent(email) : '') + '">' + (pj ? 'Modifier' : 'Remplir') + '</a>' : '') + '</span></li>');
+    }
+    return (pourAutre ? '<a class="back" href="#/equipe">← Équipe</a>' : '') +
+      '<div class="page-head"><div><h1>' + (pourAutre ? 'Journée de ' + esc(nomUser(email)) : 'Ma journée') + '</h1><p>' + fr(date, true) + (date === t ? ' · aujourd\'hui' : '') + '</p></div>' +
+      '<div class="actions"><input type="date" id="j-date" value="' + date + '" max="' + t + '" aria-label="Choisir le jour"></div></div>' +
+      (cg ? '<div class="note-orange">Absence validée ' + periodeConge(cg) + ' : ' + esc(cg.motif) + '.</div>' : '') +
+      (p ? '<div class="card" style="margin-bottom:16px"><div class="recap-jour"><strong>Déjà enregistré :</strong> ' + resumePointage(p) +
+        (p.distanceKm ? ' <span class="muted small">(' + String(p.distanceKm).replace('.', ',') + ' km à vol d\'oiseau)</span>' : '') + '</div></div>' : '') +
+      '<form class="card" id="f-journee" data-date="' + date + '" data-email="' + esc(email) + '">' +
+      '<div class="choix-jour" role="radiogroup" aria-label="Présence">' +
+      '<label><input type="radio" name="statut" value="present"' + (!p || p.statut === 'present' ? ' checked' : '') + '><span>J\'étais présent</span></label>' +
+      '<label><input type="radio" name="statut" value="absent"' + (p && p.statut === 'absent' ? ' checked' : '') + '><span>J\'étais absent</span></label></div>' +
+      '<div data-pane="present"><div class="field"><span>Où es-tu intervenu ?</span>' +
+      (prevus.length && !p ? '<small style="margin:-2px 0 8px">D\'après le planning : ' + prevus.map((d) => esc(nomChantier(d))).join(', ') + '.</small>' : '') +
+      '<div class="lieux" data-lieux>' + lieux.map(ligneLieu).join('') + '</div>' +
+      '<div class="actions"><button type="button" class="btn small" data-ajout-lieu>+ Un autre chantier</button>' +
+      '<button type="button" class="btn small" data-ma-position>📍 Utiliser ma position actuelle</button></div>' +
+      '<small style="margin-top:8px">Pour chaque lieu, indique le temps passé : ça sert à compter les heures de l\'équipe sur chaque chantier.</small></div></div>' +
+      '<div data-pane="absent" hidden>' + champ('Motif', '<select name="motif">' + motifsAbsence().map((m) => '<option' + (p && p.motif === m ? ' selected' : '') + '>' + esc(m) + '</option>').join('') + '</select>',
+        'Pour des congés à venir, faites plutôt une <a href="#/conges">demande d\'absence</a>.') + '</div>' +
+      champ('Commentaire (facultatif)', '<textarea name="commentaire" rows="2" placeholder="Une précision sur la journée…">' + esc(p ? p.commentaire : '') + '</textarea>') +
+      '<template id="tpl-lieu">' + ligneLieu({ dossierId: '' }) + '</template>' +
+      '<button class="btn primary big" type="submit">Enregistrer ma journée</button>' +
+      '<p class="muted small" style="margin:10px 0 0">La distance est calculée à vol d\'oiseau depuis ' + esc(S.data.reglages.departNom || 'le point de départ') + '. Si tu passes sur plusieurs chantiers, la zone retenue est celle du plus éloigné.</p></form>' +
+      '<div class="card"><h2>Mes 2 dernières semaines</h2><ul class="mini-list jours-liste">' + hist.join('') + '</ul></div>';
+  }
+
+  function brancherJournee() {
+    const f = $('#f-journee');
+    if (!f) return;
+    $('#j-date').onchange = (ev) => {
+      const v = ev.target.value;
+      if (v) location.hash = '#/journee/' + v + (f.dataset.email !== moi() ? '/' + encodeURIComponent(f.dataset.email) : '');
+    };
+    const maj = () => {
+      const st = f.querySelector('input[name=statut]:checked').value;
+      f.querySelectorAll('[data-pane]').forEach((x) => { x.hidden = x.dataset.pane !== st; });
+    };
+    f.querySelectorAll('input[name=statut]').forEach((r) => { r.onchange = maj; });
+    maj();
+    const zone = f.querySelector('[data-lieux]');
+    zone.onchange = (ev) => {
+      if (ev.target.name === 'lieu_temps') {
+        const h = ev.target.closest('[data-lieu]').querySelector('[name=lieu_heures]');
+        h.hidden = ev.target.value !== 'heures';
+        if (!h.hidden) h.focus();
+        return;
+      }
+      if (ev.target.name !== 'lieu_chantier') return;
+      const l = ev.target.closest('[data-lieu]');
+      const adr = l.querySelector('[name=lieu_adresse]');
+      adr.hidden = ev.target.value !== '__autre';
+      if (!adr.hidden) adr.focus();
+      delete l.dataset.lat; delete l.dataset.lng;
+    };
+    // Chaque ligne : on tape, les chantiers qui correspondent s'affichent dessous, un toucher choisit
+    const brancherLigne = (l) => {
+      const q = l.querySelector('[name=lieu_q]');
+      if (!q || q.dataset.branche) return;
+      q.dataset.branche = '1';
+      q.dataset.choisi = q.value;
+      const sel = l.querySelector('[name=lieu_chantier]');
+      suggestions(q, {
+        toutAuFocus: true, max: 80,
+        items: () => S.itemsJournee || [],
+        // Tant que le champ montre le chantier choisi, on propose toute la liste
+        requete: () => (q.value === q.dataset.choisi ? '' : q.value),
+        choisir: (it) => {
+          if (!sel.querySelector('option[value="' + it.id + '"]')) sel.innerHTML = S.optionsJournee(it.id);
+          sel.value = it.id;
+          q.value = q.dataset.choisi = it.titre;
+          sel.dispatchEvent(new Event('change', { bubbles: true }));
+          q.blur();
+        }
+      });
+      // Champ vidé : plus de chantier choisi
+      q.addEventListener('input', () => { if (!q.value.trim() && sel.value) { sel.value = ''; sel.dispatchEvent(new Event('change', { bubbles: true })); } });
+      // On sélectionne tout le texte au toucher, pour retaper facilement
+      q.addEventListener('focus', () => { if (sel.value) q.select(); });
+    };
+    zone.querySelectorAll('[data-lieu]').forEach(brancherLigne);
+    new MutationObserver(() => zone.querySelectorAll('[data-lieu]').forEach(brancherLigne)).observe(zone, { childList: true });
+    zone.onclick = (ev) => {
+      const b = ev.target.closest('[data-retirer-lieu]');
+      if (b) { b.closest('[data-lieu]').remove(); if (!zone.children.length) zone.insertAdjacentHTML('beforeend', $('#tpl-lieu').innerHTML); }
+    };
+    // Deuxième lieu : on propose matin pour le premier et après-midi pour le second (modifiable)
+    const ajouterLieu = () => {
+      const avant = zone.querySelectorAll('[data-lieu]');
+      zone.insertAdjacentHTML('beforeend', $('#tpl-lieu').innerHTML);
+      if (avant.length === 1 && avant[0].querySelector('[name=lieu_temps]').value === 'journee') {
+        avant[0].querySelector('[name=lieu_temps]').value = 'matin';
+        zone.lastElementChild.querySelector('[name=lieu_temps]').value = 'apres_midi';
+      }
+      return zone.lastElementChild;
+    };
+    f.querySelector('[data-ajout-lieu]').onclick = () => ajouterLieu();
+    f.querySelector('[data-ma-position]').onclick = () => essayer(async () => {
+      const pos = await maPosition();
+      const l = ajouterLieu();
+      l.dataset.lat = pos.lat; l.dataset.lng = pos.lng;
+      l.querySelector('[name=lieu_chantier]').value = '__autre';
+      const lq = l.querySelector('[name=lieu_q]');
+      if (lq) lq.value = lq.dataset.choisi = 'Autre lieu (dépôt, fournisseur…)';
+      const adr = l.querySelector('[name=lieu_adresse]');
+      adr.hidden = false; adr.value = 'Position du téléphone (' + new Date().toTimeString().slice(0, 5) + ')';
+      toast('Position ajoutée');
+    });
+    f.onsubmit = (ev) => {
+      ev.preventDefault();
+      essayer(async () => {
+        const st = f.querySelector('input[name=statut]:checked').value;
+        const lieux = Array.from(zone.querySelectorAll('[data-lieu]')).map((l) => {
+          const v = l.querySelector('[name=lieu_chantier]').value;
+          const adr = l.querySelector('[name=lieu_adresse]').value.trim();
+          const t = { temps: l.querySelector('[name=lieu_temps]').value, heures: l.querySelector('[name=lieu_heures]').value };
+          if (t.temps === 'heures' && !(Number(String(t.heures).replace(',', '.')) > 0)) throw new Error('Indique le nombre d\'heures passées.');
+          if (v && v !== '__autre') return Object.assign({ dossierId: v }, t);
+          if (l.dataset.lat) return Object.assign({ libelle: adr || 'Position du téléphone', lat: l.dataset.lat, lng: l.dataset.lng }, t);
+          if (adr) return Object.assign({ libelle: adr, adresse: adr }, t);
+          return null;
+        }).filter(Boolean);
+        if (st === 'present' && !lieux.length) throw new Error('Choisis au moins un chantier ou indique un lieu.');
+        const r = await agir('enregistrerPointage', {
+          date: f.dataset.date, email: f.dataset.email, statut: st, lieux,
+          motif: f.querySelector('[name=motif]').value, commentaire: f.querySelector('[name=commentaire]').value.trim()
+        });
+        const z = r && r.resultat;
+        toast('Journée enregistrée' + (z && z.zone ? ' · ' + (z.zone === 'GD' ? 'grand déplacement' : 'zone ' + z.zone) : ''));
+        await afficher();
+      });
+    };
+  }
+
+  /** Position du téléphone */
+  function maPosition() {
+    return new Promise((ok, ko) => {
+      if (!navigator.geolocation) { ko(new Error('Ce téléphone ne donne pas sa position.')); return; }
+      toast('Recherche de la position…');
+      navigator.geolocation.getCurrentPosition(
+        (p) => ok({ lat: Math.round(p.coords.latitude * 1e6) / 1e6, lng: Math.round(p.coords.longitude * 1e6) / 1e6, precision: Math.round(p.coords.accuracy) }),
+        (e) => ko(new Error(e.code === 1 ? 'Autorisez la localisation pour ce site dans les réglages du téléphone.' : 'Position introuvable. Réessayez dehors ou saisissez l\'adresse.')),
+        { enableHighAccuracy: true, timeout: 20000, maximumAge: 60000 });
+    });
+  }
+
+  /** Congés et absences */
+  function vueConges() {
+    const admin = estAdmin();
+    const tous = (S.data.conges || []).slice().sort((a, b) => (a.dateDebut < b.dateDebut ? 1 : -1));
+    const attente = tous.filter((c) => c.statut === 'demande').sort((a, b) => (a.dateDebut < b.dateDebut ? -1 : 1));
+    const aVenir = tous.filter((c) => c.statut === 'accepte' && c.dateFin >= today()).sort((a, b) => (a.dateDebut < b.dateDebut ? -1 : 1));
+    const ligneC = (c, actions) => '<div class="item"><div class="item-main"><span class="item-title">' + (admin ? esc(nomUser(c.email)) + ' · ' : '') + esc(c.motif) + '</span> ' + pillConge(c) +
+      '<div class="item-meta"><span>' + periodeConge(c) + '</span><span>demandé le ' + fr(c.dateDemande) + '</span>' + (c.decidePar ? '<span>par ' + esc(c.decidePar) + '</span>' : '') + '</div>' +
+      (c.commentaire ? '<div class="item-note">' + esc(c.commentaire) + '</div>' : '') +
+      (c.reponse ? '<div class="item-note"><strong>Réponse :</strong> ' + esc(c.reponse) + '</div>' : '') + '</div>' +
+      (actions ? '<div class="actions">' + actions + '</div>' : '') + '</div>';
+    const phrase = S.data.reglages.phraseConges ? '<div class="note-orange">' + esc(S.data.reglages.phraseConges) + '</div>' : '';
+    if (!admin) {
+      return '<div class="page-head"><div><h1>Mes absences</h1><p>Congés, école, récupération… La demande part à l\'administrateur.</p></div>' +
+        '<div class="actions"><button class="btn primary" data-act="demandeConge">+ Demander une absence</button></div></div>' + phrase +
+        (tous.length ? '<div class="list">' + tous.map((c) => ligneC(c, c.statut === 'demande' ? '<button class="btn ghost danger" data-act="annulerConge" data-id="' + c.id + '">Retirer</button>' : '')).join('') + '</div>'
+          : vide('Aucune demande pour l\'instant.'));
+    }
+    return '<div class="page-head"><div><h1>Congés et absences</h1><p>Demandes des techniciens et absences prévues.</p></div>' +
+      '<div class="actions"><button class="btn" data-act="demandeConge" data-direct="1">+ Saisir une absence validée</button></div></div>' +
+      '<h2 class="section-title" style="margin-top:0">À valider (' + attente.length + ')</h2>' +
+      (attente.length ? '<div class="list">' + attente.map((c) => ligneC(c, '<button class="btn green" data-act="deciderConge" data-id="' + c.id + '" data-v="accepte">Accepter</button>' +
+        '<button class="btn" data-act="deciderConge" data-id="' + c.id + '" data-v="refuse">Refuser</button>' + btnWhatsApp(c.email, 'Au sujet de ta demande d\'absence ' + periodeConge(c) + ' : '))).join('') + '</div>' : vide('Aucune demande en attente.')) +
+      '<h2 class="section-title">Absences à venir (' + aVenir.length + ')</h2>' +
+      (aVenir.length ? '<div class="list">' + aVenir.map((c) => ligneC(c, '<button class="btn ghost danger" data-act="annulerConge" data-id="' + c.id + '">Supprimer</button>')).join('') + '</div>' : vide('Aucune absence prévue.')) +
+      '<h2 class="section-title">Historique</h2>' +
+      (tous.filter((c) => aVenir.indexOf(c) < 0 && attente.indexOf(c) < 0).slice(0, 40).map((c) => ligneC(c, '')).join('') || vide('Rien pour l\'instant.'));
+  }
+
+  /** Trajets : relevé PDF par technicien et par période */
+  function vueTrajets() {
+    const t = today();
+    const debutMois = t.slice(0, 8) + '01';
+    const finMoisDernier = addDays(debutMois, -1);
+    const debutMoisDernier = finMoisDernier.slice(0, 8) + '01';
+    const admin = estAdmin();
+    const moisCourant = (S.data.pointages || []).filter((p) => p.date >= debutMois && (admin || p.email === moi()));
+    const parZone = {};
+    moisCourant.forEach((p) => { if (p.statut === 'present' && p.zone) parZone[p.zone] = (parZone[p.zone] || 0) + 1; });
+    const ordre = zonesTrajet().map((z) => z.nom).concat(['GD']);
+    const zones = Object.keys(parZone).sort((a, b) => ordre.indexOf(a) - ordre.indexOf(b));
+    return '<div class="page-head"><div><h1>' + (admin ? 'Trajets' : 'Mes trajets') + '</h1><p>Relevé jour par jour, avec la distance à vol d\'oiseau depuis ' + esc(S.data.reglages.departNom || 'le point de départ') + ' et la zone.</p></div></div>' +
+      '<form class="card" id="f-trajets">' +
+      (admin ? champ('Technicien', '<select name="email"><option value="">Toute l\'équipe (un PDF, une page par personne)</option>' +
+        techniciens().map((u) => '<option value="' + esc(u.email) + '">' + esc(u.nom || u.email) + '</option>').join('') + '</select>') : '') +
+      '<div class="row2">' + champ('Du', input('du', debutMoisDernier, 'date')) + champ('Au', input('au', finMoisDernier, 'date', 'max="' + t + '"')) + '</div>' +
+      '<div class="actions" style="margin-bottom:14px"><button type="button" class="btn small" data-periode="' + debutMoisDernier + '|' + finMoisDernier + '">Mois dernier</button>' +
+      '<button type="button" class="btn small" data-periode="' + debutMois + '|' + t + '">Ce mois-ci</button>' +
+      '<button type="button" class="btn small" data-periode="' + addDays(lundiDe(t), -7) + '|' + addDays(lundiDe(t), -1) + '">Semaine dernière</button></div>' +
+      '<button class="btn primary" type="submit">Télécharger le PDF</button>' +
+      '<p class="muted small" style="margin:10px 0 0">Le PDF peut être fait à tout moment. ' + (admin ? 'Une copie est rangée dans Google Drive, dossier « Trajets ».' : '') + '</p></form>' +
+      '<div class="card"><h2>Ce mois-ci' + (admin ? ' (toute l\'équipe)' : '') + '</h2>' +
+      (zones.length ? '<ul class="mini-list">' + zones.map((z) => '<li><span>' + esc(libZone(z)) + '</span><strong>' + parZone[z] + ' jour(s)</strong></li>').join('') + '</ul>'
+        : '<p class="muted small" style="margin:0">Aucune journée déclarée ce mois-ci.</p>') + '</div>';
+  }
+
+  /** Équipe : présences de la semaine, technicien par technicien */
+  function vueEquipe(semaine) {
+    const t = today();
+    const lundi = lundiDe(semaine && /^\d{4}-\d{2}-\d{2}$/.test(semaine) ? semaine : t);
+    const jours = [0, 1, 2, 3, 4].map((i) => addDays(lundi, i));
+    const techs = techniciens();
+    const cell = (u, j) => {
+      const p = pointageDe(u.email, j);
+      const cg = congeDuJour(u.email, j);
+      const lien = j <= t ? '<a class="small" href="#/journee/' + j + '/' + encodeURIComponent(u.email) + '">' + (p ? 'modifier' : 'remplir') + '</a>' : '';
+      let html;
+      if (p) html = resumePointage(p);
+      else if (cg) html = '<span class="pill grey">' + esc(cg.motif) + '</span>';
+      else if (j > t) html = chantiersPrevus(u.email, j).map((d) => '<span class="muted">' + esc(nomChantier(d)) + '</span>').join('<br>') || '';
+      else html = '<span class="ko-dot">Non déclaré</span>';
+      return '<td class="jour">' + html + (lien ? '<br>' + lien : '') + '</td>';
+    };
+    return '<div class="page-head"><div><h1>Équipe et présences</h1><p>Semaine du ' + fr(lundi, true) + '</p></div>' +
+      '<div class="actions"><a class="btn" href="#/equipe/' + addDays(lundi, -7) + '">← Semaine précédente</a>' +
+      (lundi < lundiDe(t) ? '<a class="btn" href="#/equipe/' + addDays(lundi, 7) + '">Semaine suivante →</a>' : '') +
+      '<a class="btn" href="#/trajets">Trajets (PDF)</a></div></div>' +
+      (techs.length ? '<div class="card" style="overflow-x:auto"><table class="equipe"><thead><tr><th>Technicien</th>' +
+        jours.map((j) => '<th>' + fr(j, true) + '</th>').join('') + '</tr></thead><tbody>' +
+        techs.map((u) => '<tr><td><strong>' + esc(u.nom || u.email) + '</strong><br>' + btnWhatsApp(u.email, 'Bonjour ' + prenom(u.email) + ', ') +
+          (u.telephone ? '<a class="btn ghost small" href="tel:' + esc(u.telephone) + '">Appeler</a>' : '') + '</td>' + jours.map((j) => cell(u, j)).join('') + '</tr>').join('') +
+        '</tbody></table></div>' : vide('Aucun technicien. Ajoutez-les dans les réglages, avec le rôle « Technicien ».')) +
+      '<p class="muted small">Le rappel « présence » part chaque jour ouvré à ' + esc((mailCfg('presence').heure || '15')) + ' h aux techniciens qui n\'ont pas encore rempli leur journée (sauf s\'ils sont en congé).</p>';
+  }
+
   function vueTerrainChantier() {
     const { dossier: d, commentaires, factures, commandes } = S.dossier;
     const pct = Number(d.avancement) || 0;
@@ -1386,8 +1868,8 @@
       const jours = String(m.jours || '').split(',');
       const k = m.cle;
       const avecDelai = !!LIB_DELAI[k];
-      const avecRythme = ['nouvelle_commande', 'livraison', 'recap', 'reception_nc', 'pv_reserves', 'planning_tech', 'arc_nc'].indexOf(k) < 0;
-      const avecHoraire = ['nouvelle_commande', 'reception_nc', 'pv_reserves', 'planning_tech', 'arc_nc'].indexOf(k) < 0;
+      const avecRythme = ['nouvelle_commande', 'livraison', 'recap', 'reception_nc', 'pv_reserves', 'planning_tech', 'arc_nc', 'presence', 'conge_demande', 'conge_reponse'].indexOf(k) < 0;
+      const avecHoraire = ['nouvelle_commande', 'reception_nc', 'pv_reserves', 'planning_tech', 'arc_nc', 'conge_demande', 'conge_reponse'].indexOf(k) < 0;
       const avecCopie = ['pv_reserves', 'reception_nc', 'a_facturer', 'facture_inter'].indexOf(k) >= 0;
       const resume = m.active === 'oui'
         ? (avecHoraire ? jours.filter(Boolean).map((j) => LETTRES[Number(j) - 1]).join(' ') + ' à ' + m.heure + ' h' : 'immédiat')
@@ -1434,6 +1916,16 @@
       '<label class="field"><span>Jours non travaillés</span><input type="text" name="joursNonTravailles" value="' + esc(r.joursNonTravailles || '') + '" placeholder="Ex. : 2026-12-24/2027-01-02, 2027-05-07">' +
       '<small>En plus des jours fériés (comptés automatiquement). Dates au format AAAA-MM-JJ, ou périodes AAAA-MM-JJ/AAAA-MM-JJ, séparées par une virgule.</small></label>' +
       '<label class="field"><span>Identifiant de l\'agenda</span><input type="text" name="agendaId" value="' + esc(r.agendaId) + '" placeholder="Vide = agenda principal du compte contact"></label>' +
+      '<h2 style="margin-top:8px">Trajets</h2>' +
+      '<div class="row2"><label class="field"><span>Nom du point de départ</span><input type="text" name="departNom" value="' + esc(r.departNom || '') + '" placeholder="Ex. : Dépôt Kalisud"><small>Affiché dans l\'appli et sur les PDF.</small></label>' +
+      '<label class="field"><span>Adresse du point de départ</span><input type="text" name="departAdresse" value="' + esc(r.departAdresse || '') + '" placeholder="N°, rue, code postal, commune">' +
+      '<small>' + (r.departLat ? 'Position actuelle : ' + esc(r.departLat) + ', ' + esc(r.departLng) + ' (retrouvée à partir de l\'adresse).' : 'La position est retrouvée à partir de l\'adresse à l\'enregistrement.') + '</small></label></div>' +
+      '<label class="field"><span>Zones de trajet</span><input type="text" name="zones" value="' + esc(r.zones || '1A:5,1B:10,2:20,3:30,4:40,5:50') + '">' +
+      '<small>Sous la forme nom:km maximum, séparés par des virgules (distance à vol d\'oiseau depuis le point de départ). Exemple : 1A:5,1B:10,2:20. Au-delà de la dernière : grand déplacement.</small></label>' +
+      '<h2 style="margin-top:8px">Congés et absences</h2>' +
+      '<label class="field"><span>Motifs d\'absence</span><input type="text" name="motifsAbsence" value="' + esc(r.motifsAbsence || '') + '"><small>Séparés par une virgule.</small></label>' +
+      '<label class="field"><span>Phrase de rappel</span><input type="text" name="phraseConges" value="' + esc(r.phraseConges || '') + '"><small>Affichée aux techniciens quand ils font une demande, et ajoutée au mail de réponse.</small></label>' +
+      '<label class="field"><span>Absences validées dans l\'agenda</span><select name="congesAgenda">' + opt('oui', r.congesAgenda || 'oui', 'Oui, en événement « journée entière »') + opt('non', r.congesAgenda || 'oui', 'Non') + '</select></label>' +
       '<h2 style="margin-top:8px">Mode test</h2>' +
       '<div class="row2"><label class="field"><span>Mode test</span><select name="modeTest">' + opt('oui', r.modeTest, 'Activé') + opt('non', r.modeTest, 'Désactivé (utilisation réelle)') + '</select>' +
       '<small>En mode test, tous les mails vont à l\'adresse de test et l\'agenda n\'est pas lu automatiquement.</small></label>' +
@@ -1825,6 +2317,37 @@
         }
       });
     },
+    demandeConge(direct) {
+      const admin = estAdmin();
+      const motifs = motifsAbsence();
+      const cren = (name) => '<select name="' + name + '" aria-label="Créneau"><option value="journee">Journée</option><option value="matin">Matin</option><option value="apres_midi">Après-midi</option></select>';
+      fenetre({
+        titre: direct ? 'Saisir une absence validée' : 'Demande d\'absence',
+        sousTitre: direct ? 'Elle est validée tout de suite (par exemple le calendrier école d\'un apprenti).' : esc(S.data.reglages.phraseConges || ''),
+        corps: (direct ? champ('Technicien *', '<select name="email">' + techniciens().map((u) => '<option value="' + esc(u.email) + '">' + esc(u.nom || u.email) + '</option>').join('') + '</select>') : '') +
+          champ('Motif *', '<select name="motif">' + motifs.map((m) => '<option>' + esc(m) + '</option>').join('') + '</select>') +
+          '<div class="row2">' + champ('Du *', input('dateDebut', '', 'date')) + champ('Créneau', cren('creneauDebut')) + '</div>' +
+          '<div class="row2">' + champ('Au', input('dateFin', '', 'date'), 'Vide = un seul jour.') + champ('Créneau', cren('creneauFin')) + '</div>' +
+          champ('Commentaire', '<textarea name="commentaire" rows="2"></textarea>'),
+        bouton: direct ? 'Enregistrer' : 'Envoyer la demande',
+        valider: async (v) => {
+          if (!v.dateDebut) throw new Error('Indiquez la date de début.');
+          if (v.dateFin && v.dateFin < v.dateDebut) throw new Error('La date de fin est avant la date de début.');
+          await agir('demanderConge', Object.assign({}, v, { dateFin: v.dateFin || v.dateDebut, valider: !!(direct && admin) }),
+            direct ? 'Absence enregistrée' : 'Demande envoyée');
+        }
+      });
+    },
+    deciderConge(id, decision) {
+      const c = (S.data.conges || []).find((x) => x.id === id);
+      fenetre({
+        titre: decision === 'accepte' ? 'Accepter la demande' : 'Refuser la demande',
+        sousTitre: esc(nomUser(c.email)) + ' · ' + esc(c.motif) + ' ' + periodeConge(c),
+        corps: champ('Message pour ' + esc(prenom(c.email)) + ' (facultatif)', '<textarea name="reponse" rows="3"></textarea>', 'Il part par mail avec la réponse.'),
+        bouton: decision === 'accepte' ? 'Accepter' : 'Refuser', classe: decision === 'accepte' ? 'green' : 'danger',
+        valider: (v) => agir('deciderConge', { id, decision, reponse: v.reponse }, decision === 'accepte' ? 'Absence acceptée' : 'Absence refusée')
+      });
+    },
     confirmer(titre, texte, bouton, fn, classe) {
       fenetre({ titre, corps: '<p>' + texte + '</p>', bouton, classe: classe || 'primary', valider: fn });
     },
@@ -2024,6 +2547,10 @@
 
   const ACTIONS = {
     logout: () => deconnecter(),
+    demandeConge: (el) => FORMS.demandeConge(!!el.dataset.direct),
+    deciderConge: (el) => FORMS.deciderConge(el.dataset.id, el.dataset.v),
+    annulerConge: (el) => FORMS.confirmer('Retirer cette absence ?', 'Elle sera supprimée' + (estAdmin() ? ' (et retirée de l\'agenda si elle y était).' : '.'), 'Retirer',
+      () => agir('annulerConge', { id: el.dataset.id }, 'Absence retirée'), 'danger'),
     installer: async () => {
       if (!invitationInstall) return;
       invitationInstall.prompt();
@@ -2172,6 +2699,50 @@
   };
 
   function apresAffichage(page) {
+    if (page === 'journee' || (page === '' && $('#f-journee'))) brancherJournee();
+    if (page === '' && $('#tech-q')) {
+      const q = $('#tech-q');
+      q.oninput = () => { S.techQ = q.value; filtrerTech(); };
+      suggestionsCartes(q, '#tech-liste .terrain-card');
+      const choisir = (ev) => {
+        const b = ev.target.closest('[data-techfiltre]');
+        if (!b) return;
+        S.techFiltre = b.dataset.techfiltre;
+        document.querySelectorAll('#tech-filtres [data-techfiltre]').forEach((x) => x.classList.toggle('primary', x.dataset.techfiltre === S.techFiltre));
+        filtrerTech();
+        if (b.closest('#tech-tuiles')) $('#tech-filtres').scrollIntoView({ behavior: 'smooth', block: 'start' });
+      };
+      $('#tech-filtres').onclick = choisir;
+      $('#tech-tuiles').onclick = choisir;
+      brancherFiltres('tech', filtrerTech);
+      filtrerTech();
+    }
+    if (page === 'trajets' && $('#f-trajets')) {
+      const f = $('#f-trajets');
+      f.onclick = (ev) => {
+        const b = ev.target.closest('[data-periode]');
+        if (!b) return;
+        const p = b.dataset.periode.split('|');
+        f.du.value = p[0]; f.au.value = p[1];
+      };
+      f.onsubmit = (ev) => {
+        ev.preventDefault();
+        essayer(async () => {
+          const v = Object.fromEntries(new FormData(f));
+          if (!v.du || !v.au || v.au < v.du) throw new Error('Choisissez une période valide.');
+          toast('Préparation du PDF…');
+          const r = await api('trajetsPdf', v);
+          const bin = atob(r.base64);
+          const octets = new Uint8Array(bin.length);
+          for (let i = 0; i < bin.length; i++) octets[i] = bin.charCodeAt(i);
+          const url = URL.createObjectURL(new Blob([octets], { type: 'application/pdf' }));
+          const a = document.createElement('a');
+          a.href = url; a.download = r.nom; document.body.appendChild(a); a.click(); a.remove();
+          setTimeout(() => URL.revokeObjectURL(url), 30000);
+          toast('PDF téléchargé');
+        });
+      };
+    }
     if (page === '' && $('#chantiers-q')) {
       $('#chantiers-q').oninput = (ev) => {
         const mots = motsDe(ev.target.value);
@@ -2199,7 +2770,7 @@
       brancherFiltres('terrain', filtrerTerrain);
       filtrerTerrain();
     }
-    if (page === '') {
+    if (page === '' && $('#loupe')) {
       const inp = $('#loupe');
       const box = $('#loupe-res');
       const chercher = () => {

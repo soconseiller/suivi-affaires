@@ -1,0 +1,447 @@
+
+/* ==================================================================
+ * ÉQUIPE : PRÉSENCES, TRAJETS ET CONGÉS DES TECHNICIENS
+ * (repris de l'appli de base So Conseiller)
+ * ================================================================== */
+
+function estAdmin_(user) { return !!user && user.role === 'admin'; }
+
+/** Durée d'une journée de travail, en heures (d'après les heures d'ouverture) */
+function heuresJournee_() {
+  return creneauxTravail_().reduce(function (t, c) { return t + Math.max(0, c[1] - c[0]); }, 0) / 60;
+}
+/** Heures d'un lieu dans une journée : journée, matin, après-midi, ou nombre saisi */
+function heuresLieu_(temps, heures) {
+  const c = creneauxTravail_();
+  if (temps === 'heures') return Math.round(Number(String(heures || '').replace(',', '.')) * 100) / 100 || 0;
+  if (temps === 'matin') return (c[0][1] - c[0][0]) / 60;
+  if (temps === 'apres_midi') return (c[1][1] - c[1][0]) / 60;
+  return heuresJournee_();
+}
+
+/** Coordonnées d'une adresse (service Google Maps) ; null si introuvable */
+function geocoder_(adresse) {
+  const a = String(adresse || '').trim();
+  if (!a) return null;
+  const res = Maps.newGeocoder().setRegion('fr').setLanguage('fr').geocode(a);
+  if (!res || res.status !== 'OK' || !res.results || !res.results.length) return null;
+  const loc = res.results[0].geometry.location;
+  return { lat: Math.round(loc.lat * 1e6) / 1e6, lng: Math.round(loc.lng * 1e6) / 1e6, adresse: res.results[0].formatted_address };
+}
+
+/** Adresse d'un point GPS (service Google Maps) ; '' si introuvable */
+function adresseDePosition_(lat, lng) {
+  try {
+    const res = Maps.newGeocoder().setRegion('fr').setLanguage('fr').reverseGeocode(lat, lng);
+    if (!res || res.status !== 'OK' || !res.results || !res.results.length) return '';
+    // On préfère une vraie adresse (numéro et rue) ; sinon la première réponse
+    const precise = res.results.filter(function (r) { return (r.types || []).some(function (t) { return t === 'street_address' || t === 'premise'; }); })[0];
+    return String((precise || res.results[0]).formatted_address || '').replace(/, France$/, '');
+  } catch (e) {
+    Logger.log('Adresse de la position : ' + e);
+    return '';
+  }
+}
+
+/** Met à jour le point de départ des trajets à partir de son adresse */
+function majDepart_(adresse) {
+  const g = geocoder_(adresse);
+  if (!g) throw erreur_('Adresse du point de départ introuvable : ' + adresse);
+  const reg = lireReglages_();
+  ['departLat', 'departLng'].forEach(function (k) {
+    const v = String(k === 'departLat' ? g.lat : g.lng);
+    if (reg[k] === undefined) insert_('Reglages', { cle: k, valeur: v }); else update_('Reglages', 'cle', k, { valeur: v });
+  });
+  CACHE_ = {};
+}
+
+/** Distance à vol d'oiseau en km (arrondie au dixième) */
+function distanceKm_(lat1, lng1, lat2, lng2) {
+  const r = Math.PI / 180;
+  const dLat = (lat2 - lat1) * r, dLng = (lng2 - lng1) * r;
+  const a = Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos(lat1 * r) * Math.cos(lat2 * r) * Math.sin(dLng / 2) * Math.sin(dLng / 2);
+  return Math.round(6371 * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a)) * 10) / 10;
+}
+
+/** Distance depuis le point de départ (réglages) ; null si un point manque */
+function distanceDepart_(lat, lng) {
+  const reg = lireReglages_();
+  const dl = Number(reg.departLat), dg = Number(reg.departLng);
+  if (!isFinite(lat) || !isFinite(lng) || !dl || !dg || (!lat && !lng)) return null;
+  return distanceKm_(dl, dg, lat, lng);
+}
+
+/**
+ * Zones de trajet, d'après le réglage « 1A:5,1B:10,2:20… » → [{ nom: '1A', min: 0, max: 5 }, …].
+ * Un réglage sans noms (« 10,20,30 ») donne les zones 1, 2, 3.
+ */
+function zonesTrajet_(texte) {
+  const out = [];
+  String(texte !== undefined ? texte : (lireReglages_().zones || REGLAGES_DEFAUT.zones)).split(',').forEach(function (x, i) {
+    const p = String(x).trim().split(':');
+    if (!p[0]) return;
+    const nom = p.length > 1 ? p[0].trim().toUpperCase() : String(i + 1);
+    const max = Number(String(p.length > 1 ? p[1] : p[0]).trim().replace(',', '.'));
+    out.push({ nom: nom, min: out.length ? out[out.length - 1].max : 0, max: max });
+  });
+  return out;
+}
+
+/** Zone d'un trajet : nom de la zone ('1A', '2'…) ou 'GD' (grand déplacement, au-delà de la dernière zone) */
+function zonePour_(km) {
+  if (km === null || km === undefined || km === '' || !isFinite(Number(km))) return '';
+  const z = zonesTrajet_();
+  for (let i = 0; i < z.length; i++) if (Number(km) <= z[i].max) return z[i].nom;
+  return 'GD';
+}
+
+function libelleZone_(nom) {
+  if (!nom) return '';
+  const z = zonesTrajet_();
+  if (nom === 'GD') return 'Grand déplacement (plus de ' + (z.length ? z[z.length - 1].max : 0) + ' km)';
+  const t = z.filter(function (x) { return x.nom === nom; })[0];
+  return t ? 'Zone ' + t.nom + ' (' + String(t.min).replace('.', ',') + ' à ' + String(t.max).replace('.', ',') + ' km)' : 'Zone ' + nom;
+}
+
+function poserPosition_(id, lat, lng, lieu) {
+  const km = distanceDepart_(lat, lng);
+  const patch = { lat: String(lat), lng: String(lng), distanceKm: km === null ? '' : String(km), zone: zonePour_(km) };
+  if (lieu !== undefined) patch.lieu = lieu;
+  majDossier_(id, patch);
+  return patch;
+}
+
+/** Localise un dossier à partir de son adresse ; renvoie false si l'adresse est introuvable */
+function localiserParAdresse_(id, adresse) {
+  if (!String(adresse || '').trim()) return false;
+  const g = geocoder_(adresse);
+  if (!g) return false;
+  poserPosition_(id, g.lat, g.lng);
+  return true;
+}
+
+/** Recalcule distances et zones (après un changement de point de départ ou de zones) */
+function recalculerDistances_() {
+  CACHE_ = {};
+  all_('Dossiers').forEach(function (d) {
+    if (!d.lat || !d.lng) return;
+    const km = distanceDepart_(Number(d.lat), Number(d.lng));
+    update_('Dossiers', 'id', d.id, { distanceKm: km === null ? '' : String(km), zone: zonePour_(km) });
+  });
+  all_('Pointages').forEach(function (p) {
+    let lieux = [];
+    try { lieux = JSON.parse(p.lieux || '[]'); } catch (e) { lieux = []; }
+    let max = null;
+    lieux.forEach(function (l) {
+      if (l.lat && l.lng) { l.km = distanceDepart_(Number(l.lat), Number(l.lng)); }
+      if (l.km !== null && l.km !== undefined && l.km !== '' && (max === null || Number(l.km) > max)) max = Number(l.km);
+    });
+    update_('Pointages', 'id', p.id, { lieux: JSON.stringify(lieux), distanceKm: max === null ? '' : String(max), zone: zonePour_(max) });
+  });
+}
+
+function utilisateur_(email) {
+  return all_('Utilisateurs').filter(function (u) { return u.email === String(email || '').toLowerCase(); })[0] || null;
+}
+function nomUtilisateur_(email) {
+  const u = utilisateur_(email);
+  return u ? (u.nom || u.email) : String(email || '');
+}
+function prenomDe_(email) {
+  const u = utilisateur_(email);
+  return u && u.nom ? u.nom.split(' ')[0] : String(email || '').split('@')[0];
+}
+function techniciensActifs_() {
+  return all_('Utilisateurs').filter(function (u) { return u.role === 'technicien' && u.actif !== 'non'; });
+}
+
+/**
+ * Présence d'un jour :
+ * d = { date, email (admin seulement), statut: present|absent, motif, commentaire,
+ *       lieux: [{ dossierId } | { libelle, adresse } | { libelle, lat, lng }] }
+ * La zone du jour est celle du lieu le plus éloigné du point de départ.
+ */
+function enregistrerPointage_(d, user) {
+  const admin = estAdmin_(user);
+  const email = String(admin && d.email ? d.email : user.email).toLowerCase();
+  if (!utilisateur_(email)) throw erreur_('Personne inconnue : ' + email);
+  const date = String(d.date || '').slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) throw erreur_('Indiquez la date.');
+  const today = jour_(new Date());
+  if (date > today) throw erreur_('On ne peut pas déclarer une journée à venir.');
+  if (!admin && ecartJours_(date, today) > 31) throw erreur_('Plus d\'un mois : demandez à l\'administrateur de corriger.');
+  const statut = d.statut === 'absent' ? 'absent' : 'present';
+  const lieux = [];
+  let max = null;
+  if (statut === 'present') {
+    (d.lieux || []).forEach(function (l) {
+      const out = { dossierId: '', libelle: '', lat: '', lng: '', km: '', temps: '', heures: '' };
+      // Temps passé sur ce lieu : journée, matin, après-midi ou nombre d'heures
+      out.temps = ['journee', 'matin', 'apres_midi', 'heures'].indexOf(l.temps) >= 0 ? l.temps : 'journee';
+      out.heures = String(heuresLieu_(out.temps, l.heures));
+      if (l.dossierId) {
+        let dos = trouver_('Dossiers', 'id', l.dossierId);
+        if (!dos) return;
+        if ((!dos.lat || !dos.lng) && dos.lieu) {
+          try { localiserParAdresse_(dos.id, dos.lieu); dos = trouver_('Dossiers', 'id', l.dossierId); } catch (e) { Logger.log(e); }
+        }
+        out.dossierId = dos.id; out.libelle = dos.chantier || dos.client || dos.titreRdv; out.lat = dos.lat; out.lng = dos.lng;
+      } else {
+        out.libelle = String(l.libelle || l.adresse || 'Autre lieu').trim();
+        if (l.lat && l.lng) { out.lat = String(l.lat); out.lng = String(l.lng); }
+        else if (l.adresse) {
+          const g = geocoder_(l.adresse);
+          if (!g) throw erreur_('Adresse introuvable : ' + l.adresse);
+          out.lat = String(g.lat); out.lng = String(g.lng);
+        }
+      }
+      if (out.lat && out.lng) {
+        const km = distanceDepart_(Number(out.lat), Number(out.lng));
+        out.km = km === null ? '' : km;
+        if (km !== null && (max === null || km > max)) max = km;
+      }
+      lieux.push(out);
+    });
+    if (!lieux.length) throw erreur_('Indiquez au moins un chantier ou un lieu.');
+    if (lieux.some(function (l) { return !(Number(l.heures) > 0); })) throw erreur_('Indiquez le nombre d\'heures passées.');
+    const total = lieux.reduce(function (t, l) { return t + Number(l.heures); }, 0);
+    if (total > 14) throw erreur_('Plus de 14 heures dans la journée : vérifiez les temps indiqués.');
+  } else if (!d.motif) {
+    throw erreur_('Indiquez le motif de l\'absence.');
+  }
+  const ligne = {
+    date: date, email: email, statut: statut, motif: statut === 'absent' ? String(d.motif || '') : '',
+    lieux: JSON.stringify(lieux), distanceKm: max === null ? '' : String(max), zone: zonePour_(max),
+    commentaire: String(d.commentaire || ''), saisiPar: user.nom || user.email, majLe: horodatage_(new Date())
+  };
+  const existant = all_('Pointages').filter(function (p) { return p.email === email && p.date === date; })[0];
+  // Chantiers à recalculer : ceux d'avant et ceux de maintenant
+  const touches = {};
+  lieux.forEach(function (l) { if (l.dossierId) touches[l.dossierId] = true; });
+  if (existant) {
+    try { JSON.parse(existant.lieux || '[]').forEach(function (l) { if (l.dossierId) touches[l.dossierId] = true; }); } catch (e) { /* ancien format */ }
+    update_('Pointages', 'id', existant.id, ligne);
+  } else { ligne.id = nouvelId_('T'); ligne.demo = 'non'; insert_('Pointages', ligne); }
+  CACHE_ = {};
+  return { zone: ligne.zone, distanceKm: ligne.distanceKm };
+}
+
+function supprimerPointage_(d, user) {
+  const p = trouver_('Pointages', 'id', d.id);
+  if (!p) throw erreur_('Journée introuvable.');
+  delete_('Pointages', 'id', p.id);
+}
+
+/** Relevé des trajets en PDF : un technicien (ou tous), jour par jour, sur une période */
+function trajetsPdf_(d, user) {
+  const admin = estAdmin_(user);
+  const du = String(d.du || '').slice(0, 10), au = String(d.au || '').slice(0, 10);
+  if (!du || !au || au < du) throw erreur_('Indiquez une période valide.');
+  if (ecartJours_(du, au) > 400) throw erreur_('Période trop longue (400 jours au maximum).');
+  let emails;
+  if (!admin) emails = [user.email];
+  else if (d.email) emails = [String(d.email).toLowerCase()];
+  else emails = techniciensActifs_().map(function (u) { return u.email; });
+  if (!emails.length) throw erreur_('Aucun technicien à éditer.');
+  const reg = lireReglages_();
+  const pointages = all_('Pointages');
+  const conges = all_('Conges').filter(function (c) { return c.statut === 'accepte'; });
+  const zonesOrdre = zonesTrajet_().map(function (z) { return z.nom; }).concat(['GD']);
+  const JOURS = ['dim.', 'lun.', 'mar.', 'mer.', 'jeu.', 'ven.', 'sam.'];
+  const e = echapper_;
+  const css = 'body{font-family:Arial,Helvetica,sans-serif;color:#1F2238;font-size:10.5pt}' +
+    'h1{font-size:16pt;color:#222468;margin:0}h2{font-size:13pt;color:#222468;margin:22px 0 6px;border-bottom:2px solid #FF741B;padding-bottom:4px}' +
+    '.bandeau{background:#222468;color:#fff;padding:12px 16px;border-bottom:4px solid #FF741B}.bandeau h1{color:#fff}' +
+    '.sous{font-size:9.5pt;color:#555;margin:6px 0 0}table{width:100%;border-collapse:collapse;margin-top:6px}' +
+    'th{background:#EEF0F8;color:#222468;text-align:left;font-size:9pt;padding:5px 6px;border:1px solid #D5D8E6}' +
+    'td{padding:4px 6px;border:1px solid #D5D8E6;font-size:9.5pt;vertical-align:top}.we td{color:#999}.abs td{background:#FFF4EC}' +
+    '.tot td{font-weight:bold;background:#F6F7FB}.saut{page-break-before:always}';
+  let html = '<html><head><meta charset="utf-8"><style>' + css + '</style></head><body>';
+  emails.forEach(function (email, idx) {
+    const u = utilisateur_(email) || { nom: email };
+    const parZone = {}; zonesOrdre.forEach(function (z) { parZone[z] = 0; });
+    let presents = 0, sansLieu = 0;
+    const absences = {};
+    const lignes = [];
+    for (let j = du, n = 0; j <= au && n < 401; j = jour_(ajouterJours_(j, 1)), n++) {
+      const dt = ajouterJours_(j, 0);
+      const js = dt.getDay();
+      const p = pointages.filter(function (x) { return x.email === email && x.date === j; })[0];
+      const cg = conges.filter(function (c) { return c.email === email && c.dateDebut <= j && c.dateFin >= j; })[0];
+      const weekend = js === 0 || js === 6;
+      if (!p && weekend) continue;
+      let pres = '', lieu = '', km = '', zone = '', cls = '';
+      if (p && p.statut === 'present') {
+        presents++;
+        pres = 'Présent';
+        let ls = [];
+        try { ls = JSON.parse(p.lieux || '[]'); } catch (er) { ls = []; }
+        lieu = ls.map(function (l) {
+          return e(l.libelle || '') + (l.km !== '' && l.km !== undefined ? ' (' + String(l.km).replace('.', ',') + ' km)' : '') +
+            (l.heures ? ' · ' + String(Math.round(Number(l.heures) * 10) / 10).replace('.', ',') + ' h' : '');
+        }).join('<br>');
+        km = p.distanceKm ? String(p.distanceKm).replace('.', ',') : '';
+        zone = p.zone ? (p.zone === 'GD' ? 'GD' : 'Zone ' + p.zone) : '';
+        if (p.zone) parZone[p.zone] = (parZone[p.zone] || 0) + 1; else sansLieu++;
+        if (p.commentaire) lieu += '<br><i>' + e(p.commentaire) + '</i>';
+      } else if (p && p.statut === 'absent') {
+        pres = 'Absent'; lieu = e(p.motif || ''); cls = 'abs';
+        absences[p.motif || 'Autre'] = (absences[p.motif || 'Autre'] || 0) + 1;
+      } else if (cg) {
+        pres = 'Absent'; lieu = e(cg.motif) + ' (validé)'; cls = 'abs';
+        absences[cg.motif] = (absences[cg.motif] || 0) + 1;
+      } else {
+        pres = '<span style="color:#B8352B">Non déclaré</span>';
+      }
+      lignes.push('<tr class="' + (weekend ? 'we ' : '') + cls + '"><td>' + JOURS[js] + ' ' + formatFr_(j) + '</td><td>' + pres + '</td><td>' + lieu + '</td><td style="text-align:right">' + km + '</td><td>' + zone + '</td></tr>');
+    }
+    html += (idx ? '<div class="saut"></div>' : '') +
+      '<div class="bandeau"><h1>' + e(reg.entreprise || 'Kalisud') + ' · Relevé des trajets</h1></div>' +
+      '<h2>' + e(u.nom || email) + '</h2>' +
+      '<p class="sous">Période du ' + formatFr_(du) + ' au ' + formatFr_(au) + ' · Distances à vol d\'oiseau depuis : ' + e(reg.departNom || reg.departAdresse || '') +
+      ' · Édité le ' + formatFr_(jour_(new Date())) + '</p>' +
+      '<table><thead><tr><th style="width:17%">Jour</th><th style="width:13%">Présence</th><th>Chantier(s) / lieu</th><th style="width:9%">Km</th><th style="width:10%">Zone</th></tr></thead><tbody>' +
+      (lignes.join('') || '<tr><td colspan="5">Aucune journée sur la période.</td></tr>') + '</tbody></table>' +
+      '<h2>Récapitulatif</h2><table><tbody>' +
+      zonesOrdre.map(function (z) { return '<tr><td>' + e(libelleZone_(z)) + '</td><td style="text-align:right;width:20%">' + (parZone[z] || 0) + ' jour(s)</td></tr>'; }).join('') +
+      (sansLieu ? '<tr><td>Présent, lieu non localisé</td><td style="text-align:right">' + sansLieu + ' jour(s)</td></tr>' : '') +
+      Object.keys(absences).map(function (m) { return '<tr><td>Absence : ' + e(m) + '</td><td style="text-align:right">' + absences[m] + ' jour(s)</td></tr>'; }).join('') +
+      '<tr class="tot"><td>Jours de présence</td><td style="text-align:right">' + presents + ' jour(s)</td></tr></tbody></table>';
+  });
+  html += '<p class="sous" style="margin-top:18px">Document généré par l\'appli ' + e(reg.entreprise || 'Kalisud') + '.</p></body></html>';
+  const nom = 'Trajets ' + (emails.length === 1 ? nomUtilisateur_(emails[0]) : 'équipe') + ' ' + du + ' au ' + au + '.pdf';
+  const pdf = Utilities.newBlob(html, 'text/html', 'trajets.html').getAs('application/pdf').setName(nom);
+  // Copie rangée dans Google Drive (dossier « Trajets »)
+  try {
+    const root = DriveApp.getFolderById(PropertiesService.getScriptProperties().getProperty('FOLDER_ID'));
+    const it = root.getFoldersByName('Trajets');
+    (it.hasNext() ? it.next() : root.createFolder('Trajets')).createFile(pdf);
+  } catch (er) { Logger.log('Copie Drive : ' + er); }
+  return { nom: nom, base64: Utilities.base64Encode(pdf.getBytes()) };
+}
+
+const LIB_CRENEAU_CONGE = { journee: 'journée', matin: 'matin', apres_midi: 'après-midi' };
+
+function libellePeriodeConge_(c) {
+  const cd = c.creneauDebut && c.creneauDebut !== 'journee' ? ' (' + LIB_CRENEAU_CONGE[c.creneauDebut] + ')' : '';
+  const cf = c.creneauFin && c.creneauFin !== 'journee' ? ' (' + LIB_CRENEAU_CONGE[c.creneauFin] + ')' : '';
+  if (c.dateDebut === c.dateFin) return 'le ' + formatFr_(c.dateDebut) + cd;
+  return 'du ' + formatFr_(c.dateDebut) + cd + ' au ' + formatFr_(c.dateFin) + cf;
+}
+
+/** Absent toute la journée (congé validé couvrant le jour entier) ? */
+function estAbsentJour_(email, date) {
+  return all_('Conges').some(function (c) {
+    if (c.email !== email || c.statut !== 'accepte' || c.dateDebut > date || c.dateFin < date) return false;
+    if (date === c.dateDebut && c.creneauDebut && c.creneauDebut !== 'journee') return false;
+    if (date === c.dateFin && c.dateFin !== c.dateDebut && c.creneauFin && c.creneauFin !== 'journee') return false;
+    return true;
+  });
+}
+
+function varsConge_(c) {
+  const reg = lireReglages_();
+  return {
+    entreprise: reg.entreprise || '', technicien: nomUtilisateur_(c.email), prenom: prenomDe_(c.email), motif: c.motif || '',
+    periode: libellePeriodeConge_(c), commentaire: c.commentaire || '', reponse: c.reponse || '',
+    decision: c.statut === 'accepte' ? 'acceptée' : c.statut === 'refuse' ? 'refusée' : 'en attente',
+    phrase_conges: reg.phraseConges || '', lien: CONFIG.APP_URL + '/#/conges', _id: ''
+  };
+}
+
+/** Envoie un mail configuré à une adresse précise (sans tenir compte des destinataires du réglage) */
+function envoyerA_(cle, to, vars, cleRelance) {
+  const m = configMail_(cle);
+  if (!m || m.active !== 'oui') return;
+  const copie = JSON.parse(JSON.stringify(m));
+  copie.destinataires = to;
+  copie.copieTechniciens = 'non';
+  envoyer_(copie, vars, cleRelance);
+}
+
+/**
+ * Demande d'absence. Un administrateur peut aussi saisir directement une absence validée
+ * pour un technicien (d.email + d.valider = true), par exemple le calendrier école d'un apprenti.
+ */
+function demanderConge_(d, user) {
+  const admin = estAdmin_(user);
+  const email = String(admin && d.email ? d.email : user.email).toLowerCase();
+  if (!utilisateur_(email)) throw erreur_('Personne inconnue.');
+  const motifs = String(lireReglages_().motifsAbsence || '').split(',').map(function (x) { return x.trim(); }).filter(Boolean);
+  if (!d.motif || (motifs.length && motifs.indexOf(d.motif) < 0)) throw erreur_('Choisissez le motif.');
+  const debut = String(d.dateDebut || '').slice(0, 10), fin = String(d.dateFin || d.dateDebut || '').slice(0, 10);
+  if (!debut) throw erreur_('Indiquez la date de début.');
+  if (fin < debut) throw erreur_('La date de fin est avant la date de début.');
+  const c = {
+    id: nouvelId_('A'), email: email, motif: d.motif, dateDebut: debut, creneauDebut: LIB_CRENEAU_CONGE[d.creneauDebut] ? d.creneauDebut : 'journee',
+    dateFin: fin, creneauFin: LIB_CRENEAU_CONGE[d.creneauFin] ? d.creneauFin : 'journee', commentaire: String(d.commentaire || ''),
+    statut: 'demande', dateDemande: jour_(new Date()), demo: 'non'
+  };
+  if (debut === fin) c.creneauFin = c.creneauDebut;
+  if (admin && d.valider) {
+    c.statut = 'accepte'; c.decidePar = user.nom || user.email; c.dateDecision = c.dateDemande;
+    insert_('Conges', c);
+    ecrireCongeAgenda_(c);
+    if (email !== user.email) envoyerA_('conge_reponse', email, varsConge_(c));
+  } else {
+    insert_('Conges', c);
+    envoyerMaintenant_('conge_demande', varsConge_(c), '');
+  }
+  return c.id;
+}
+
+/** L'administrateur accepte ou refuse */
+function deciderConge_(d, user) {
+  const c = trouver_('Conges', 'id', d.id);
+  if (!c) throw erreur_('Demande introuvable.');
+  if (['accepte', 'refuse'].indexOf(d.decision) < 0) throw erreur_('Choisissez : accepter ou refuser.');
+  const patch = { statut: d.decision, decidePar: user.nom || user.email, dateDecision: jour_(new Date()), reponse: String(d.reponse || '') };
+  if (c.eventId && d.decision === 'refuse') { effacerEvenement_(c.eventId); patch.eventId = ''; }
+  update_('Conges', 'id', c.id, patch);
+  const maj = trouver_('Conges', 'id', c.id);
+  if (d.decision === 'accepte' && !maj.eventId) ecrireCongeAgenda_(maj);
+  envoyerA_('conge_reponse', c.email, varsConge_(trouver_('Conges', 'id', c.id)));
+}
+
+/** Retire une demande (le technicien, tant qu'elle n'est pas traitée ; l'administrateur, toujours) */
+function annulerConge_(d, user) {
+  const c = trouver_('Conges', 'id', d.id);
+  if (!c) throw erreur_('Demande introuvable.');
+  if (!estAdmin_(user) && (c.email !== user.email || c.statut !== 'demande')) {
+    throw erreur_('Cette demande a déjà été traitée : voyez avec l\'administrateur.');
+  }
+  if (c.eventId) effacerEvenement_(c.eventId);
+  delete_('Conges', 'id', c.id);
+}
+
+/** Absence validée : un événement « journée entière » dans l'agenda de l'entreprise */
+function ecrireCongeAgenda_(c) {
+  if (lireReglages_().congesAgenda !== 'oui' || c.demo === 'oui') return;
+  try {
+    const p = function (s) { const x = String(s).split('-').map(Number); return new Date(x[0], x[1] - 1, x[2]); };
+    const finExclue = p(c.dateFin); finExclue.setDate(finExclue.getDate() + 1);
+    const ev = agenda_().createAllDayEvent('🌴 ' + nomUtilisateur_(c.email) + ' – ' + c.motif, p(c.dateDebut), finExclue,
+      { description: libellePeriodeConge_(c) + (c.commentaire ? '\n' + c.commentaire : '') });
+    try { ev.setTag('suiviAffaires', 'conge'); } catch (e) { /* facultatif */ }
+    update_('Conges', 'id', c.id, { eventId: ev.getId() });
+  } catch (e) { Logger.log('Congé dans l\'agenda : ' + e); }
+}
+
+/** 15 h (réglable) : chaque technicien qui travaille aujourd'hui et n'a pas encore déclaré sa journée */
+function envoyerRappelsPresence_(m, today, etat) {
+  techniciensActifs_().forEach(function (u) {
+    if (estAbsentJour_(u.email, today)) return;
+    if (all_('Pointages').some(function (p) { return p.email === u.email && p.date === today; })) return;
+    const cle = 'presence|' + u.email;
+    if (etat[cle] === today) return;
+    const copie = JSON.parse(JSON.stringify(m));
+    copie.destinataires = u.email;
+    copie.copieTechniciens = 'non';
+    envoyer_(copie, {
+      entreprise: lireReglages_().entreprise || '', prenom: (u.nom || '').split(' ')[0] || '', date: formatFr_(today),
+      lien: CONFIG.APP_URL + '/#/journee', _id: ''
+    }, cle);
+  });
+}
+
