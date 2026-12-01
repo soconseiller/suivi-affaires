@@ -320,6 +320,7 @@
       lien('#/archives', 'Archives') +
       '<div class="nav-sep"></div>' +
       lien('#/terrain', 'Infos chantiers') +
+      (faitChantiers((S.data.users || []).find((x) => x.email === u.email) || u) ? lien('#/journee', 'Ma journée', c.jourNonDeclare ? '!' : '', true) : '') +
       lien('#/equipe', 'Équipe et présences') +
       lien('#/conges', 'Congés et absences', c.conges, c.conges) +
       lien('#/trajets', 'Trajets (PDF)') +
@@ -777,6 +778,31 @@
    * ================================================================ */
   const PARCOURS = ['devis_a_faire', 'devis_envoye', 'commande', 'materiel', 'planifie', 'en_cours', 'termine', 'facture'];
 
+  /** Heures déclarées dans « Ma journée » sur ce chantier, au total et par personne */
+  function heuresChantier(id) {
+    const parPersonne = {};
+    let total = 0, jours = 0;
+    (S.data.pointages || []).forEach((p) => {
+      if (p.statut !== 'present') return;
+      let compte = false;
+      lieuxDe(p).forEach((l) => {
+        if (l.dossierId !== id) return;
+        const h = Number(l.heures) || 0;
+        total += h; parPersonne[p.email] = (parPersonne[p.email] || 0) + h; compte = true;
+      });
+      if (compte) jours++;
+    });
+    return { total: Math.round(total * 100) / 100, jours, parPersonne };
+  }
+  function blocHeures(d) {
+    const h = heuresChantier(d.id);
+    if (!h.total) return '';
+    return '<div class="small muted" style="margin:14px 0 4px">Heures déclarées (Ma journée)</div>' +
+      '<p style="margin:0"><strong>' + nb(h.total) + ' h</strong> <span class="muted small">sur ' + h.jours + ' journée(s)</span></p>' +
+      '<ul class="mini-list" style="margin-top:6px">' + Object.keys(h.parPersonne).sort((a, b) => h.parPersonne[b] - h.parPersonne[a])
+        .map((e) => '<li><span>' + esc(nomUser(e)) + '</span><strong>' + nb(Math.round(h.parPersonne[e] * 100) / 100) + ' h</strong></li>').join('') + '</ul>';
+  }
+
   function vueDossier() {
     const { dossier: d, commandes, factures, commentaires, historique } = S.dossier;
     const idx = PARCOURS.indexOf(d.etape);
@@ -895,7 +921,7 @@
       ]) + '<div class="progress-line" style="margin:12px 0 4px"><div class="progress"><span style="width:' + (Number(d.avancement) || 0) + '%"></span></div><strong>' + (Number(d.avancement) || 0) + ' %</strong></div>' +
         (interventionsDe(d.id).length ? '<div class="small muted" style="margin:14px 0 4px">Interventions</div>' + listeInterventions(interventionsDe(d.id))
           : '<p class="small muted">Dates : ' + datesChantier(d) + '</p>')
-        : '<p class="muted">Pas encore planifié.</p>') + '</div>' +
+        : '<p class="muted">Pas encore planifié.</p>') + blocHeures(d) + '</div>' +
       (['en_cours', 'termine', 'facture'].indexOf(d.etape) >= 0 || d.pvStatut || (S.dossier.documents || []).some((x) => x.type !== 'devis')
         ? '<div class="card"><h2>PV de réception</h2>' + blocPV(d, S.dossier.documents || []) + '</div>' : '') +
       '<div class="card"><h2>Factures</h2>' + (factures.length ? '<ul class="mini-list">' + factures.map((f) =>
@@ -1012,6 +1038,9 @@
   const mod = (k) => k !== 'discussion' && k !== 'materiel';
   const moi = () => S.data.user.email;
   const passee = (c) => c.statut !== 'demandee';
+  const nb = (x) => String(Math.round(x * 10) / 10).replace('.', ',');
+  /** Administrateur qui travaille aussi sur les chantiers : il déclare ses heures dans « Ma journée » (sans trajets ni zones) */
+  const faitChantiers = (u) => !!u && (u.role === 'technicien' || (u.role === 'admin' && u.chantiers === 'oui'));
   const techniciens = () => (S.data.users || []).filter((u) => u.role === 'technicien' && u.actif !== 'non');
   const pillMessages = () => '';
   const totalNonLus = () => 0;
@@ -1940,7 +1969,7 @@
 
       blocHoraires() +
       '<div class="card"><h2>Utilisateurs</h2><p class="muted small" style="margin-top:0">Seules ces adresses Google peuvent se connecter. Elles ont aussi accès aux PDF et photos dans Google Drive. « Téléphone » demande que la personne ait activé les notifications dans « Mon téléphone » ; sinon, elle reçoit le mail.</p>' +
-      '<div style="overflow-x:auto"><table class="users"><thead><tr><th>Adresse Gmail</th><th>Nom</th><th>Rôle</th><th>Reçoit les rappels par</th><th>Actif</th><th></th></tr></thead><tbody id="users-body">' + users + '</tbody></table></div>' +
+      '<div style="overflow-x:auto"><table class="users"><thead><tr><th>Adresse Gmail</th><th>Nom</th><th>Rôle</th><th>Reçoit les rappels par</th><th title="Pour un administrateur qui travaille aussi sur les chantiers : il déclare ses heures dans « Ma journée »">Aussi sur les chantiers</th><th>Actif</th><th></th></tr></thead><tbody id="users-body">' + users + '</tbody></table></div>' +
       '<div class="actions" style="margin-top:12px"><button class="btn" data-act="addUser">+ Ajouter une personne</button><button class="btn primary" data-act="saveUsers">Enregistrer les utilisateurs</button></div></div>' +
 
       '<div class="card"><h2>Données de démonstration</h2><p class="muted small" style="margin-top:0">Neuf dossiers fictifs à toutes les étapes, pour essayer l\'appli. Ils sont marqués « démo » et se suppriment d\'un clic sans toucher aux vrais dossiers.</p>' +
@@ -1953,6 +1982,7 @@
       '<td><select name="role"><option value="admin"' + (u.role === 'admin' ? ' selected' : '') + '>Administration</option><option value="technicien"' + (u.role === 'technicien' ? ' selected' : '') + '>Technicien</option></select></td>' +
       '<td><select name="canal">' + [['mail', 'Mail'], ['tel', 'Téléphone'], ['both', 'Les deux']].map((c) =>
         '<option value="' + c[0] + '"' + ((u.canal || 'mail') === c[0] ? ' selected' : '') + '>' + c[1] + '</option>').join('') + '</select></td>' +
+      '<td><input type="checkbox" name="chantiers"' + (u.chantiers === 'oui' ? ' checked' : '') + ' aria-label="Travaille aussi sur les chantiers" title="Pour un administrateur : il déclare ses heures dans « Ma journée »"></td>' +
       '<td><input type="checkbox" name="actif"' + (u.actif !== 'non' ? ' checked' : '') + ' aria-label="Actif"></td>' +
       '<td><button class="btn ghost" data-act="delUser" aria-label="Retirer">✕</button></td></tr>';
   }
@@ -2687,6 +2717,7 @@
         nom: tr.querySelector('[name=nom]').value.trim(),
         role: tr.querySelector('[name=role]').value,
         actif: tr.querySelector('[name=actif]').checked ? 'oui' : 'non',
+        chantiers: tr.querySelector('[name=chantiers]') && tr.querySelector('[name=chantiers]').checked ? 'oui' : 'non',
         canal: tr.querySelector('[name=canal]').value
       })).filter((u) => u.email);
       await agir('enregistrerUtilisateurs', { users }, 'Utilisateurs enregistrés');
