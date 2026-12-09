@@ -314,7 +314,7 @@
       (!estAdmin()
         ? lien('#/', 'Tableau de bord') + lien('#/journee', 'Ma journée', c.jourNonDeclare ? '!' : '', true) + lien('#/conges', 'Mes absences') +
           lien('#/terrain', 'Infos chantiers') + lienSav + lien('#/trajets', 'Mes trajets (PDF)') + lien('#/telephone', 'Mon téléphone') +
-          '<div class="nav-user">' + esc(u.nom || u.email) + '<br><button type="button" data-act="logout">Se déconnecter</button>' +
+          '<div class="nav-user">' + esc(u.nom || u.email) + '<br><button type="button" data-act="logout">Se déconnecter</button>' + choixTheme() +
           '<div style="margin-top:10px;font-size:11px;opacity:.6">par So Conseiller</div></div>'
         : '') + (!estAdmin() ? '' :
       lien('#/', 'Tableau de bord') +
@@ -334,8 +334,16 @@
       lien('#/trajets', 'Trajets (PDF)') +
       lien('#/telephone', 'Mon téléphone') +
       lien('#/reglages', 'Réglages') +
-      '<div class="nav-user">' + esc(u.nom || u.email) + '<br><button type="button" data-act="logout">Se déconnecter</button>' +
+      '<div class="nav-user">' + esc(u.nom || u.email) + '<br><button type="button" data-act="logout">Se déconnecter</button>' + choixTheme() +
       '<div style="margin-top:10px;font-size:11px;opacity:.6">par So Conseiller</div></div>');
+  }
+
+  /** Clair, sombre ou comme le téléphone (gardé sur cet appareil) */
+  function choixTheme() {
+    const t = self.KALISUD_THEME ? self.KALISUD_THEME.choix() : 'clair';
+    return '<div class="theme-choix" role="group" aria-label="Thème de l\'appli">' +
+      [['clair', '☀️ Clair'], ['sombre', '🌙 Sombre'], ['auto', 'Auto']].map((x) => '<button type="button" data-act="theme" data-t="' + x[0] + '" aria-pressed="' + (t === x[0]) + '"' + (x[0] === 'auto' ? ' title="Comme le réglage du téléphone"' : '') + '>' + x[1] + '</button>').join('') + '</div>' +
+      '<div style="margin-top:8px;font-size:11px;opacity:.7"><a href="/conditions" style="color:inherit">Conditions</a> · <a href="/confidentialite" style="color:inherit">Confidentialité</a></div>';
   }
 
   function fermerMenu() {
@@ -3069,6 +3077,7 @@
     },    ignorer: (el) => FORMS.confirmer('Ignorer ce rendez-vous ?', 'Il ne sera plus proposé dans les devis à faire. Vous le retrouverez dans les archives.', 'Ignorer',
       () => agir('ignorer', { id: el.dataset.id }, 'Rendez-vous ignoré')),
     reponse: (el) => FORMS.reponse(el.dataset.id),
+    theme: (el) => { if (self.KALISUD_THEME) self.KALISUD_THEME.changer(el.dataset.t); dessinerMenu('#/' + (location.hash.replace(/^#\/?/, '').split('/')[0] || '')); },
     dvPeriode: (el) => { S.dvPeriode = el.dataset.p; afficher(); },
     reviser: (el) => FORMS.confirmer('Devis à réviser ?', 'Le devis revient dans « Devis à faire » demain, et le compteur de relances repart à zéro.', 'À réviser',
       () => agir('reviserDevis', { id: el.dataset.id }, 'Devis remis à faire')),
