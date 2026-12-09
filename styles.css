@@ -396,3 +396,16 @@ select[data-savliste] { width: 100%; margin-top: 6px; }
 /* Réglages › Modules */
 .module-ligne { display: flex; gap: 10px; align-items: flex-start; padding: 10px 0; border-top: 1px solid var(--line, #E3E3E1); margin: 0; }
 .module-ligne input { margin-top: 4px; }
+
+/* Écran chantier : temps, travaux supplémentaires, reste à faire */
+.temps-chantier { margin-top: 12px; }
+.temps-ligne { display: flex; justify-content: space-between; gap: 10px; padding: 3px 0; font-size: 14px; }
+.progress.depasse span { background: var(--red, #D9480F); }
+.txt-red { color: var(--red, #D9480F); }
+.ts-liste { list-style: none; margin: 0; padding: 0; }
+.ts-item { border-top: 1px solid var(--line, #E3E3E1); padding: 10px 0; }
+.ts-item:first-child { border-top: 0; padding-top: 0; }
+.raf-liste li { align-items: center; }
+.raf-fait label > span { text-decoration: line-through; color: var(--muted, #79858B); }
+button.link { background: none; border: 0; padding: 0; color: var(--navy); text-decoration: underline; cursor: pointer; font: inherit; }
+button.link.danger { color: var(--red, #D9480F); font-size: 12px; }
