@@ -8,6 +8,8 @@
   const CFG = window.SUIVI_CONFIG || {};
   const $ = (s, el) => (el || document).querySelector(s);
   const S = { token: null, data: null, dossier: null };
+  /** Module allumé dans Réglages > Modules (sans réglage : tout est allumé) */
+  const modActif = (cle) => !S.data || !S.data.modulesActifs || S.data.modulesActifs.indexOf(cle) >= 0;
 
   /* ================================================================
    * OUTILS
@@ -181,6 +183,7 @@
         if (out.code === 'NON_CONNECTE' || out.code === 'ACCES_REFUSE') {
           deconnecter(out.error);
         }
+        if (out.code === 'HORS_HORAIRES') montrerFerme(out.error);
         const e = new Error(out.error || 'Erreur inconnue');
         e.code = out.code;
         e.serveur = true;
@@ -235,6 +238,16 @@
     initGoogle();
   }
 
+  /** Écran « appli fermée » : hors des horaires de travail de la personne */
+  function montrerFerme(msg) {
+    $('#app').hidden = true;
+    $('#login').hidden = true;
+    $('#ferme').hidden = false;
+    $('#ferme-msg').textContent = msg || 'L\'appli est fermée en dehors des horaires de travail.';
+    $('#ferme-retry').onclick = () => { $('#ferme').hidden = true; demarrer(); };
+    $('#ferme-out').onclick = () => { $('#ferme').hidden = true; deconnecter(); };
+  }
+
   function deconnecter(msg) {
     S.token = null;
     stocker('sa_token', null);
@@ -249,12 +262,12 @@
       $('#app').hidden = false;
       enregistrerSW().then(rafraichirJeton).catch(() => {});
       if (!location.hash || location.hash === '#') {
-        location.hash = S.data.user.role === 'technicien' ? '#/terrain' : '#/';
+        location.hash = '#/';
       } else {
         afficher();
       }
     } catch (e) {
-      if (e.code !== 'NON_CONNECTE' && e.code !== 'ACCES_REFUSE') montrerConnexion(e.message);
+      if (e.code !== 'NON_CONNECTE' && e.code !== 'ACCES_REFUSE' && e.code !== 'HORS_HORAIRES') montrerConnexion(e.message);
     }
   }
 
@@ -277,9 +290,12 @@
       receptions: S.data.commandes.filter((c2) => ouvert(parId(c2.dossierId)) && recepOuverte(c2) && c2.dateLivraison && c2.dateLivraison <= today()).length,
       receptionsRetard: S.data.commandes.filter((c2) => ouvert(parId(c2.dossierId)) && (enRetard.reception(c2) || c2.receptionStatut === 'non_conforme')).length,
       aPlanifier: dOuverts.filter((d) => ['commande', 'materiel'].indexOf(d.etape) >= 0 && !d.dateDebut).length,
-      enCours: ds.filter((d) => d.etape === 'en_cours').length,
+      enCours: ds.filter((d) => d.etape === 'en_cours' && (Number(d.avancement) || 0) < 100).length,
       planifies: dOuverts.filter((d) => ['planifie', 'en_cours'].indexOf(d.etape) >= 0 || (d.dateDebut && ['commande', 'materiel'].indexOf(d.etape) >= 0)).length,
-      factures: fs.filter((f) => f.faite !== 'oui' && parId(f.dossierId)).length
+      factures: fs.filter((f) => f.faite !== 'oui' && parId(f.dossierId)).length,
+      conges: (S.data.conges || []).filter((x) => x.statut === 'demande').length,
+      jourNonDeclare: !(S.data.pointages || []).some((p) => p.email === S.data.user.email && p.date === today()) && jourTravaille(today()) &&
+        !congeDuJour(S.data.user.email, today())
     };
   }
 
@@ -289,8 +305,16 @@
       '<a href="' + href + '" class="' + (route === href ? 'active' : '') + '">' + label +
       (n ? '<span class="badge' + (late ? ' late' : '') + '">' + n + '</span>' : '') + '</a>';
     const u = S.data.user;
+    const savATraiter = (S.data.sav || []).filter((x) => x.statut === 'a_traiter');
+    const lienSav = modActif('sav') ? lien('#/sav', 'SAV', savATraiter.length, savATraiter.some((x) => x.urgence === 'bloquant')) : '';
     $('#nav').innerHTML =
       '<div class="nav-brand"><img src="logo-kalisud.svg" alt="Kalisud – menuiserie alu &amp; pvc"><span>Suivi des affaires</span></div>' +
+      (!estAdmin()
+        ? lien('#/', 'Tableau de bord') + lien('#/journee', 'Ma journée', c.jourNonDeclare ? '!' : '', true) + lien('#/conges', 'Mes absences') +
+          lien('#/terrain', 'Infos chantiers') + lienSav + lien('#/trajets', 'Mes trajets (PDF)') + lien('#/telephone', 'Mon téléphone') +
+          '<div class="nav-user">' + esc(u.nom || u.email) + '<br><button type="button" data-act="logout">Se déconnecter</button>' +
+          '<div style="margin-top:10px;font-size:11px;opacity:.6">par So Conseiller</div></div>'
+        : '') + (!estAdmin() ? '' :
       lien('#/', 'Tableau de bord') +
       lien('#/devis', 'Devis à faire', c.devis, c.devisRetard) +
       lien('#/relances', 'Relances clients', c.relancesDues || '', c.relancesDues) +
@@ -298,12 +322,17 @@
       lien('#/planning', 'Planning', c.aPlanifier, false) +
       lien('#/facturer', 'À facturer', c.factures, c.factures) +
       lien('#/archives', 'Archives') +
+      lienSav +
       '<div class="nav-sep"></div>' +
       lien('#/terrain', 'Infos chantiers') +
+      (faitChantiers((S.data.users || []).find((x) => x.email === u.email) || u) ? lien('#/journee', 'Ma journée', c.jourNonDeclare ? '!' : '', true) : '') +
+      lien('#/equipe', 'Équipe et présences') +
+      lien('#/conges', 'Congés et absences', c.conges, c.conges) +
+      lien('#/trajets', 'Trajets (PDF)') +
       lien('#/telephone', 'Mon téléphone') +
-      (estAdmin() ? lien('#/reglages', 'Réglages') : '') +
+      lien('#/reglages', 'Réglages') +
       '<div class="nav-user">' + esc(u.nom || u.email) + '<br><button type="button" data-act="logout">Se déconnecter</button>' +
-      '<div style="margin-top:10px;font-size:11px;opacity:.6">par So Conseiller</div></div>';
+      '<div style="margin-top:10px;font-size:11px;opacity:.6">par So Conseiller</div></div>');
   }
 
   function fermerMenu() {
@@ -323,7 +352,11 @@
     try {
       let html;
       switch (parts[0] || '') {
-        case '': html = vueAccueil(); break;
+        case '': html = estAdmin() ? vueAccueil() : vueTableauTech(); break;
+        case 'journee': html = vueJournee(parts[1], parts[2] ? decodeURIComponent(parts[2]) : ''); break;
+        case 'conges': html = vueConges(); break;
+        case 'trajets': html = vueTrajets(); break;
+        case 'equipe': html = estAdmin() ? vueEquipe(parts[1]) : '<div class="empty">Réservé aux administrateurs.</div>'; break;
         case 'devis': html = vueDevis(); break;
         case 'relances': html = vueRelances(); break;
         case 'commandes': html = vueCommandes(); break;
@@ -332,6 +365,7 @@
         case 'archives': html = vueArchives(); break;
         case 'reglages': html = estAdmin() ? vueReglages() : '<div class="empty">Réservé aux administrateurs.</div>'; break;
         case 'telephone': html = vueTelephone(); break;
+        case 'sav': html = !modActif('sav') ? '<div class="empty">Le SAV n\'est pas activé (Réglages &gt; Modules).</div>' : parts[1] ? vueSavFiche(parts[1]) : vueSav(); break;
         case 'terrain':
           if (parts[1]) { await chargerDossier(parts[1]); html = vueTerrainChantier(); } else html = vueTerrain();
           break;
@@ -550,12 +584,13 @@
         '<div class="bar-row"><span>' + esc(m) + '</span><div class="bar-track"><div class="bar-fill" style="width:' + Math.round((100 * motifs[m]) / maxM) + '%"></div></div><span class="v">' + motifs[m] + '</span></div>').join('') + '</div>'
       : '<p class="muted small">Aucun devis refusé pour l\'instant.</p>';
 
-    const chantiers = ds.filter((d) => d.etape === 'en_cours' || d.etape === 'planifie').sort((a, b) => ((a.dateDebut || 'z') < (b.dateDebut || 'z') ? -1 : 1));
+    // Un chantier à 100 % compte comme terminé : il n'est plus dans la liste
+    const chantiers = ds.filter((d) => (d.etape === 'en_cours' || d.etape === 'planifie') && (Number(d.avancement) || 0) < 100).sort((a, b) => ((a.dateDebut || 'z') < (b.dateDebut || 'z') ? -1 : 1));
 
     const h = new Date().getHours();
     return '<div class="page-head"><div><h1>' + (h < 18 ? 'Bonjour' : 'Bonsoir') + ' ' + esc((u.nom || '').split(' ')[0]) + '</h1>' +
       '<p>' + fr(t, true) + ' · ' + ds.filter(ouvert).length + ' dossiers ouverts</p></div>' +
-      '<div class="actions"><button class="btn" data-act="nouveau">+ Nouveau dossier</button><button class="btn" data-act="scan">Lire l\'agenda maintenant</button></div></div>' +
+      '<div class="actions">' + boutonSav() + '<button class="btn" data-act="nouveau">+ Nouveau dossier</button><button class="btn" data-act="scan">Lire l\'agenda maintenant</button></div></div>' +
       '<div class="loupe"><svg class="loupe-ico" width="20" height="20" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7" fill="none" stroke="currentColor" stroke-width="2"/><path d="M20 20l-4-4" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>' +
       '<input type="search" id="loupe" placeholder="Rechercher un dossier : client, chantier, n° de devis ou de commande, document…" autocomplete="off" aria-label="Rechercher un dossier">' +
       '<div id="loupe-res" class="loupe-res" hidden></div></div>' +
@@ -585,11 +620,15 @@
       '</div></div>' +
       '<div class="card"><h2>Motifs de refus</h2>' + motifsHtml + '</div>' +
       '<div class="card"><h2>Chantiers</h2>' +
-      (chantiers.length ? '<ul class="mini-list">' + chantiers.map((d) =>
-        '<li style="display:block"><a href="#/dossier/' + d.id + '">' + esc(nomChantier(d)) + '</a>' +
-        '<div class="progress-line"><div class="progress"><span style="width:' + (Number(d.avancement) || 0) + '%"></span></div>' + (Number(d.avancement) || 0) + ' %</div></li>').join('') + '</ul>'
+      (chantiers.length ? '<div class="loupe loupe-petite" style="margin-bottom:8px"><svg class="loupe-ico" width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7" fill="none" stroke="currentColor" stroke-width="2"/><path d="M20 20l-4-4" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>' +
+        '<input type="search" id="chantiers-q" placeholder="Rechercher un chantier…" autocomplete="off" aria-label="Rechercher un chantier"></div>' +
+        '<ul class="mini-list" id="chantiers-liste" style="max-height:420px;overflow-y:auto">' + chantiers.map((d) =>
+        '<li style="display:block" data-cherche="' + esc(sansAccent([nomChantier(d), nomClient(d), d.lieu, d.chantier, d.numDevis].join(' '))) + '"><a href="#/dossier/' + d.id + '">' + esc(nomChantier(d)) + '</a>' +
+        '<div class="progress-line"><div class="progress"><span style="width:' + (Number(d.avancement) || 0) + '%"></span></div>' + (Number(d.avancement) || 0) + ' %</div></li>').join('') + '</ul>' +
+        '<p class="muted small" id="chantiers-vide" hidden>Aucun chantier ne correspond.</p>'
         : '<p class="muted small">Aucun chantier planifié.</p>') + '</div>' +
-      '</div>';
+      '</div>' +
+      '<div style="margin-top:16px">' + carteEquipeJour() + '</div>';
   }
 
   /* ================================================================
@@ -745,6 +784,31 @@
    * ================================================================ */
   const PARCOURS = ['devis_a_faire', 'devis_envoye', 'commande', 'materiel', 'planifie', 'en_cours', 'termine', 'facture'];
 
+  /** Heures déclarées dans « Ma journée » sur ce chantier, au total et par personne */
+  function heuresChantier(id) {
+    const parPersonne = {};
+    let total = 0, jours = 0;
+    (S.data.pointages || []).forEach((p) => {
+      if (p.statut !== 'present') return;
+      let compte = false;
+      lieuxDe(p).forEach((l) => {
+        if (l.dossierId !== id) return;
+        const h = Number(l.heures) || 0;
+        total += h; parPersonne[p.email] = (parPersonne[p.email] || 0) + h; compte = true;
+      });
+      if (compte) jours++;
+    });
+    return { total: Math.round(total * 100) / 100, jours, parPersonne };
+  }
+  function blocHeures(d) {
+    const h = heuresChantier(d.id);
+    if (!h.total) return '';
+    return '<div class="small muted" style="margin:14px 0 4px">Heures déclarées (Ma journée)</div>' +
+      '<p style="margin:0"><strong>' + nb(h.total) + ' h</strong> <span class="muted small">sur ' + h.jours + ' journée(s)</span></p>' +
+      '<ul class="mini-list" style="margin-top:6px">' + Object.keys(h.parPersonne).sort((a, b) => h.parPersonne[b] - h.parPersonne[a])
+        .map((e) => '<li><span>' + esc(nomUser(e)) + '</span><strong>' + nb(Math.round(h.parPersonne[e] * 100) / 100) + ' h</strong></li>').join('') + '</ul>';
+  }
+
   function vueDossier() {
     const { dossier: d, commandes, factures, commentaires, historique } = S.dossier;
     const idx = PARCOURS.indexOf(d.etape);
@@ -863,8 +927,8 @@
       ]) + '<div class="progress-line" style="margin:12px 0 4px"><div class="progress"><span style="width:' + (Number(d.avancement) || 0) + '%"></span></div><strong>' + (Number(d.avancement) || 0) + ' %</strong></div>' +
         (interventionsDe(d.id).length ? '<div class="small muted" style="margin:14px 0 4px">Interventions</div>' + listeInterventions(interventionsDe(d.id))
           : '<p class="small muted">Dates : ' + datesChantier(d) + '</p>')
-        : '<p class="muted">Pas encore planifié.</p>') + '</div>' +
-      (['en_cours', 'termine', 'facture'].indexOf(d.etape) >= 0 || d.pvStatut || (S.dossier.documents || []).some((x) => x.type !== 'devis')
+        : '<p class="muted">Pas encore planifié.</p>') + blocHeures(d) + '</div>' +
+      (['en_cours', 'termine', 'facture'].indexOf(d.etape) >= 0 || d.pvStatut || (S.dossier.documents || []).some((x) => x.type !== 'devis' && x.type !== 'sav')
         ? '<div class="card"><h2>PV de réception</h2>' + blocPV(d, S.dossier.documents || []) + '</div>' : '') +
       '<div class="card"><h2>Factures</h2>' + (factures.length ? '<ul class="mini-list">' + factures.map((f) =>
         '<li><span>' + (f.type === 'finale' ? 'Facture finale' : 'Intermédiaire ' + esc(f.pourcentage) + ' %') + '<br><span class="muted small">demandée le ' + fr(f.dateDemande) + (f.commentaire ? ' · ' + esc(f.commentaire) : '') + '</span></span>' +
@@ -875,7 +939,8 @@
             (f.type === 'intermediaire' ? '<button class="btn ghost" data-act="modifFacture" data-id="' + f.id + '">Modifier</button><button class="btn ghost danger" data-act="supprFacture" data-id="' + f.id + '">Supprimer</button>' : '')) +
         '</span></li>').join('') + '</ul>'
         : '<p class="muted">Aucune facture demandée.</p>') + '</div>' +
-      '<div class="card"><h2>Documents</h2>' + blocDocuments(d, S.dossier.documents || []) + '</div>' +
+      blocSavDossier(d) +
+      '<div class="card"><h2>Documents</h2>' + blocDocuments(d, (S.dossier.documents || []).filter((x) => x.type !== 'sav')) + '</div>' +
       '<div class="card"><h2>Commentaires et photos du chantier</h2>' + blocCommentaires(commentaires) + '</div>' +
       '<div class="card"><h2>Historique</h2><ul class="history">' + historique.map((h) =>
         '<li><span class="when">' + fr(h.date) + '</span><span><strong>' + esc(h.action) + '</strong>' + (h.note ? ' – ' + esc(h.note) : '') + ' <span class="muted">· ' + esc(h.qui) + '</span></span></li>').join('') + '</ul></div>' +
@@ -975,18 +1040,749 @@
   /* ================================================================
    * ÉCRAN CHANTIER (TECHNICIEN, TÉLÉPHONE)
    * ================================================================ */
+  /* ---------- Aides reprises de l'appli de base (recherche, filtres) ---------- */
+  const motsDe = (q) => sansAccent(q).split(/[\s,;]+/).filter(Boolean);
+  const mod = (k) => k !== 'discussion' && k !== 'materiel';
+  const moi = () => S.data.user.email;
+  const passee = (c) => c.statut !== 'demandee';
+  const nb = (x) => String(Math.round(x * 10) / 10).replace('.', ',');
+  /** Administrateur qui travaille aussi sur les chantiers : il déclare ses heures dans « Ma journée » (sans trajets ni zones) */
+  const faitChantiers = (u) => !!u && (u.role === 'technicien' || (u.role === 'admin' && u.chantiers === 'oui'));
+  const techniciens = () => (S.data.users || []).filter((u) => u.role === 'technicien' && u.actif !== 'non');
+  const pillMessages = () => '';
+  const totalNonLus = () => 0;
+  const carteMessages = () => '';
+  const carteNotifs = () => '';
+  const prenom = (email) => String(nomUser(email) || '').split(' ')[0];
+  function pillZone(z, km) {
+    if (!z) return '';
+    return '<span class="zone' + (z === 'GD' ? ' gd' : '') + '">' + (z === 'GD' ? 'Grand déplacement' : 'Zone ' + esc(z)) + '</span>' +
+      (km !== undefined && km !== '' ? ' <span class="muted small">' + String(km).replace('.', ',') + ' km</span>' : '');
+  }
+  /** Zones du réglage « 1A:5,1B:10,2:20… » → [{ nom, min, max }] (même lecture que le programme Google) */
+  function zonesTrajet() {
+    const out = [];
+    String(S.data.reglages.zones || '1A:5,1B:10,2:20,3:30,4:40,5:50').split(',').forEach((x, i) => {
+      const p = String(x).trim().split(':');
+      if (!p[0]) return;
+      out.push({ nom: p.length > 1 ? p[0].trim().toUpperCase() : String(i + 1), min: out.length ? out[out.length - 1].max : 0, max: Number(String(p.length > 1 ? p[1] : p[0]).trim().replace(',', '.')) });
+    });
+    return out;
+  }
+  function libZone(z) {
+    const zs = zonesTrajet();
+    if (z === 'GD') return 'Grand déplacement (plus de ' + (zs.length ? zs[zs.length - 1].max : 0) + ' km)';
+    const t = zs.find((x) => x.nom === z);
+    return t ? 'Zone ' + t.nom + ' (' + nb(t.min) + ' à ' + nb(t.max) + ' km)' : 'Zone ' + z;
+  }
+  /** Lien WhatsApp avec un message déjà écrit (envoi par la personne, gratuit) */
+  function lienWhatsApp(tel, texte) {
+    let n = String(tel || '').replace(/[^\d+]/g, '');
+    if (!n) return '';
+    if (n.indexOf('+') === 0) n = n.slice(1); else if (n.indexOf('00') === 0) n = n.slice(2); else if (n.indexOf('0') === 0) n = '33' + n.slice(1);
+    return 'https://wa.me/' + n + (texte ? '?text=' + encodeURIComponent(texte) : '');
+  }
+  const btnWhatsApp = (email, texte) => {
+    const u = (S.data.users || []).find((x) => x.email === email);
+    const l = u && lienWhatsApp(u.telephone, texte);
+    return l ? '<a class="btn ghost small wa" href="' + l + '" target="_blank" rel="noopener" title="Écrire à ' + esc(u.nom || u.email) + ' sur WhatsApp">WhatsApp</a>' : '';
+  };
+
+  /** Jours fériés en France (même calcul que le programme Google) */
+  const FERIES = {};
+  function feries(an) {
+    if (FERIES[an]) return FERIES[an];
+    const a = an % 19, b = Math.floor(an / 100), c = an % 100, d = Math.floor(b / 4), e = b % 4, f = Math.floor((b + 8) / 25);
+    const g = Math.floor((b - f + 1) / 3), h = (19 * a + b - d - g + 15) % 30, i = Math.floor(c / 4), k = c % 4;
+    const l = (32 + 2 * e + 2 * i - h - k) % 7, m = Math.floor((a + 11 * h + 22 * l) / 451);
+    const mois = Math.floor((h + l - 7 * m + 114) / 31), jour = ((h + l - 7 * m + 114) % 31) + 1;
+    const paques = an + '-' + String(mois).padStart(2, '0') + '-' + String(jour).padStart(2, '0');
+    const out = {};
+    ['01-01', '05-01', '05-08', '07-14', '08-15', '11-01', '11-11', '12-25'].forEach((md) => { out[an + '-' + md] = true; });
+    [1, 39, 50].forEach((n) => { out[addDays(paques, n)] = true; });
+    return (FERIES[an] = out);
+  }
+  function jourTravaille(iso) {
+    const js = new Date(iso + 'T12:00:00').getDay();
+    if (joursOuvresListe().indexOf(js) < 0 || feries(Number(iso.slice(0, 4)))[iso]) return false;
+    return !String(S.data.reglages.joursNonTravailles || '').split(',').map((x) => x.trim()).filter(Boolean)
+      .some((x) => { const p = x.split('/'); return iso >= p[0].trim() && iso <= (p[1] || p[0]).trim(); });
+  }
+
+  /* ================================================================
+   * ÉQUIPE : PRÉSENCES, TRAJETS, CONGÉS (repris de l'appli de base)
+   * ================================================================ */
+  const motifsAbsence = () => String(S.data.reglages.motifsAbsence || '').split(',').map((x) => x.trim()).filter(Boolean);
+  const LIB_STATUT_CONGE = { demande: ['En attente', 'amber'], accepte: ['Validée', 'green'], refuse: ['Refusée', 'red'] };
+  const pillConge = (c) => '<span class="pill ' + LIB_STATUT_CONGE[c.statut][1] + '">' + LIB_STATUT_CONGE[c.statut][0] + '</span>';
+  function periodeConge(c) {
+    const cr = (x) => (x && x !== 'journee' ? ' (' + LIB_CRENEAU[x].toLowerCase() + ')' : '');
+    if (c.dateDebut === c.dateFin) return 'le ' + fr(c.dateDebut, true) + cr(c.creneauDebut);
+    return 'du ' + fr(c.dateDebut, true) + cr(c.creneauDebut) + ' au ' + fr(c.dateFin, true) + cr(c.creneauFin);
+  }
+  /** Congé validé ce jour-là (journée entière ou demi-journée) */
+  const congeDuJour = (email, date) => (S.data.conges || []).find((c) => c.email === email && c.statut === 'accepte' && c.dateDebut <= date && c.dateFin >= date);
+  const pointageDe = (email, date) => (S.data.pointages || []).find((p) => p.email === email && p.date === date);
+  const lieuxDe = (p) => { try { return JSON.parse(p.lieux || '[]'); } catch (e) { return []; } };
+  function resumePointage(p) {
+    if (!p) return '';
+    if (p.statut === 'absent') return '<span class="pill grey">Absent</span> ' + esc(p.motif || '');
+    return '<span class="ok-dot">✓</span> ' + lieuxDe(p).map((l) => esc(l.libelle || '') + (l.heures ? ' <span class="muted small">' + nb(Number(l.heures)) + ' h</span>' : '')).join(', ') + ' ' + pillZone(p.zone);
+  }
+  /** Chantiers prévus ce jour-là pour cette personne (planning) */
+  function chantiersPrevus(email, date) {
+    return S.data.dossiers.filter((d) => interventionsDe(d.id).some((x) =>
+      String(x.techniciens || d.techniciens || '').split(',').indexOf(email) >= 0 && joursPeriode(x).some((j) => j.date === date)));
+  }
+  function lundiDe(iso) {
+    const p = iso.split('-').map(Number);
+    const d = new Date(p[0], p[1] - 1, p[2], 12);
+    const n = (d.getDay() + 6) % 7;
+    return addDays(iso, -n);
+  }
+
+  function carteEquipeJour() {
+    const t = today();
+    const techs = techniciens();
+    if (!techs.length) return '<div class="card"><h2>Équipe aujourd\'hui</h2><p class="muted small">Ajoutez les techniciens dans les réglages.</p></div>';
+    const conges = mod('conges') ? (S.data.conges || []).filter((c) => c.statut === 'demande').length : 0;
+    if (!mod('presences')) return conges ? '<div class="card"><h2>Absences</h2><p style="margin:0"><a href="#/conges">' + conges + ' demande(s) d\'absence à valider</a></p></div>' : '';
+    return '<div class="card"><h2>Équipe aujourd\'hui <span><a class="btn ghost" href="#/equipe">Voir la semaine</a></span></h2><ul class="mini-list">' +
+      techs.map((u) => {
+        const p = pointageDe(u.email, t);
+        const cg = congeDuJour(u.email, t);
+        const prevus = chantiersPrevus(u.email, t);
+        const etat = p ? resumePointage(p) : cg ? '<span class="pill grey">' + esc(cg.motif) + '</span>'
+          : '<span class="muted">Pas encore déclaré</span>' + (prevus.length ? ' <span class="muted small">· prévu : ' + prevus.map((d) => esc(nomChantier(d))).join(', ') + '</span>' : '');
+        return '<li><span><strong>' + esc(u.nom || u.email) + '</strong></span><span style="text-align:right">' + etat + '</span></li>';
+      }).join('') + '</ul>' +
+      (conges ? '<p style="margin:10px 0 0"><a href="#/conges">' + conges + ' demande(s) d\'absence à valider</a></p>' : '') + '</div>';
+  }
+
+
+  /* ---------- Recherche avec suggestions : on tape, les chantiers qui correspondent s'affichent dessous, un clic choisit ----------
+   * opts.items() → [{ titre, sous, texte, groupe, toujours }] ; opts.choisir(item) ; opts.toutAuFocus : liste complète sans rien taper */
+  function suggestions(input, opts) {
+    const box = document.createElement('div');
+    box.className = 'loupe-res';
+    box.setAttribute('role', 'listbox');
+    box.hidden = true;
+    input.parentElement.appendChild(box);
+    input.setAttribute('autocomplete', 'off');
+    input.setAttribute('role', 'combobox');
+    input.setAttribute('aria-expanded', 'false');
+    let liste = [], actif = -1;
+    const fermer = () => { box.hidden = true; actif = -1; input.setAttribute('aria-expanded', 'false'); };
+    const surligner = () => box.querySelectorAll('[data-i]').forEach((el) => {
+      el.classList.toggle('actif', Number(el.dataset.i) === actif);
+      if (Number(el.dataset.i) === actif) el.scrollIntoView({ block: 'nearest' });
+    });
+    const montrer = () => {
+      const mots = motsDe(opts.requete ? opts.requete() : input.value);
+      if (!mots.length && !opts.toutAuFocus) { fermer(); return; }
+      liste = opts.items().filter((it) => it.toujours || mots.every((m) => it.texte.indexOf(m) >= 0));
+      const vrais = liste.filter((it) => !it.toujours).length;
+      let groupe = null;
+      box.innerHTML = (vrais ? '' : '<div class="loupe-vide">Aucun chantier ne correspond.</div>') +
+        liste.slice(0, opts.max || 60).map((it, i) => {
+          const titre = it.groupe && it.groupe !== groupe ? '<div class="loupe-groupe">' + esc(it.groupe) + '</div>' : '';
+          groupe = it.groupe || groupe;
+          return titre + '<div class="loupe-item" role="option" data-i="' + i + '"><span><strong>' + esc(it.titre) + '</strong>' +
+            (it.sous ? '<small>' + esc(it.sous) + '</small>' : '') + '</span>' + (it.fin || '') + '</div>';
+        }).join('') + (vrais > (opts.max || 60) ? '<div class="loupe-vide">… et ' + (vrais - (opts.max || 60)) + ' autres : précisez la recherche.</div>' : '');
+      actif = mots.length && vrais ? 0 : -1;
+      box.hidden = false;
+      input.setAttribute('aria-expanded', 'true');
+      surligner();
+    };
+    const choisir = (i) => { const it = liste[i]; if (!it) return; fermer(); opts.choisir(it); };
+    input.addEventListener('input', montrer);
+    input.addEventListener('focus', () => { if (opts.toutAuFocus || input.value) montrer(); });
+    input.addEventListener('blur', () => setTimeout(fermer, 150));
+    input.addEventListener('keydown', (ev) => {
+      if (box.hidden) { if (ev.key === 'ArrowDown') montrer(); return; }
+      const n = Math.min(liste.length, opts.max || 60);
+      if (ev.key === 'ArrowDown') { actif = Math.min(n - 1, actif + 1); surligner(); ev.preventDefault(); }
+      else if (ev.key === 'ArrowUp') { actif = Math.max(0, actif - 1); surligner(); ev.preventDefault(); }
+      else if (ev.key === 'Enter') { if (actif >= 0) { choisir(actif); ev.preventDefault(); } }
+      else if (ev.key === 'Escape') fermer();
+    });
+    // mousedown : garder le champ actif pendant le clic (sinon la liste se ferme avant)
+    box.addEventListener('mousedown', (ev) => ev.preventDefault());
+    box.addEventListener('click', (ev) => { const el = ev.target.closest('[data-i]'); if (el) choisir(Number(el.dataset.i)); });
+  }
+  /** Suggestions tirées des cartes d'une liste de chantiers : un clic ouvre le chantier */
+  function suggestionsCartes(input, selecteur) {
+    suggestions(input, {
+      items: () => Array.from(document.querySelectorAll(selecteur)).map((c) => ({
+        titre: (c.querySelector('.t') || c.querySelector('a') || c).textContent.trim(),
+        sous: Array.from(c.querySelectorAll('.when')).map((x) => x.textContent.trim()).join(' · '),
+        texte: c.dataset.texte || c.dataset.cherche || '',
+        lien: c.getAttribute('href') || (c.querySelector('a') || {}).getAttribute && c.querySelector('a').getAttribute('href'),
+        fin: '<span class="muted small">' + ((c.querySelector('.progress-line strong') || {}).textContent || '') + '</span>'
+      })),
+      choisir: (it) => { if (it.lien) location.hash = it.lien; }
+    });
+  }
+
+  /* ---------- Filtres et tri des listes de chantiers (écran admin « Chantiers » et écran technicien) ----------
+   * Chaque carte porte ses infos dans des attributs data-f… ; les filtres se cumulent et sont gardés
+   * pendant la connexion (S.filtres), puis repartent à zéro au prochain chargement de l'appli. */
+  const FILTRES = ['periode', 'commune', 'zone', 'client', 'tech', 'etat', 'av', 'alerte'];
+  const communeDe = (d) => { const m = String(d.lieu || '').match(/\b\d{5}\s+([^,]+?)\s*$/); return m ? m[1].trim() : ''; };
+  /** Premier et dernier jour du chantier (interventions, sinon dates du dossier) */
+  function bornesChantier(d) {
+    const its = interventionsDe(d.id);
+    if (its.length) {
+      const jours = its.flatMap(joursPeriode).map((j) => j.date).sort();
+      return [jours[0], jours[jours.length - 1]];
+    }
+    const deb = d.dateDebut || '';
+    return [deb, d.dateFin && d.dateFin >= deb ? d.dateFin : deb];
+  }
+  /** Attributs de filtre d'une carte */
+  function attrsFiltre(d, fini) {
+    const b = bornesChantier(d);
+    const techs = (d.techniciens || '').split(',').filter(Boolean);
+    const av = Number(d.avancement) || 0;
+    const etat = d.etape === 'facture' ? 'facture' : d.etape === 'termine' ? 'termine' : d.etape === 'en_cours' ? 'en_cours' : 'planifie';
+    const alertes = [mod('discussion') && (S.data.nonLus || {})[d.id] ? 'messages' : '',
+      mod('materiel') && S.data.commandes.some((c) => c.dossierId === d.id && !passee(c)) ? 'materiel' : '',
+      !b[0] ? 'sansdate' : '', !techs.length ? 'sanstech' : ''].filter(Boolean).join(' ');
+    const a = { debut: b[0], fin: b[1], commune: sansAccent(communeDe(d)), zone: d.zone || '', client: sansAccent(nomClient(d)),
+      techs: techs.join(','), etat, av: av >= 100 ? '100' : av > 0 ? 'encours' : '0', alertes, avn: av, fini: fini ? '1' : '' };
+    return Object.keys(a).map((k) => ' data-f' + k + '="' + esc(a[k]) + '"').join('');
+  }
+  /** Bandeau de filtres (listes construites à partir des chantiers de l'écran) */
+  function barreFiltres(cle, dossiers) {
+    const f = (S.filtres = S.filtres || {})[cle] = S.filtres[cle] || {};
+    const uniques = (fn) => Array.from(new Map(dossiers.map((d) => [sansAccent(fn(d)), fn(d)]).filter((x) => x[0])).entries())
+      .sort((a, b) => a[0].localeCompare(b[0])).map((x) => [x[0], x[1]]);
+    const zones = Array.from(new Set(dossiers.map((d) => d.zone).filter(Boolean))).sort().map((z) => [z, z === 'GD' ? 'Grand déplacement' : 'Zone ' + z]);
+    const sel = (nom, lib, opts) => '<label class="field filtre"><span>' + lib + '</span><select data-filtre="' + nom + '"><option value="">Tous</option>' +
+      opts.map((o) => '<option value="' + esc(o[0]) + '"' + (f[nom] === o[0] ? ' selected' : '') + '>' + esc(o[1]) + '</option>').join('') + '</select></label>';
+    const actifs = FILTRES.filter((k) => f[k]).length;
+    return '<details class="card filtres" id="' + cle + '-filtrage"' + (actifs || f.ouvert ? ' open' : '') + '><summary>Filtres et tri' +
+      ' <span class="pill' + (actifs ? ' orange' : '') + '" data-filtres-nb>' + (actifs ? actifs + ' actif' + (actifs > 1 ? 's' : '') : 'aucun') + '</span>' +
+      ' <span class="muted small" data-filtres-compte></span></summary>' +
+      '<div class="filtres-grille">' +
+      sel('periode', 'Période', [['semaine', 'Cette semaine'], ['mois', 'Ce mois-ci'], ['moisprochain', 'Le mois prochain'], ['avenir', 'À venir'], ['passes', 'Passés'], ['perso', 'Dates au choix…']]) +
+      '<label class="field filtre" data-perso' + (f.periode === 'perso' ? '' : ' hidden') + '><span>Du</span><input type="date" data-filtre="du" value="' + esc(f.du || '') + '"></label>' +
+      '<label class="field filtre" data-perso' + (f.periode === 'perso' ? '' : ' hidden') + '><span>Au</span><input type="date" data-filtre="au" value="' + esc(f.au || '') + '"></label>' +
+      sel('commune', 'Commune', uniques(communeDe)) +
+      (dossiers.some((d) => d.zone) ? sel('zone', 'Zone de trajet', zones) : '') +
+      sel('client', 'Client', uniques(nomClient)) +
+      sel('tech', 'Technicien', techniciens().map((u) => [u.email, u.nom || u.email]).concat([['aucun', 'Sans technicien']])) +
+      sel('etat', 'État', [['planifie', 'Planifié'], ['en_cours', 'En cours'], ['termine', 'Terminé (à facturer)'], ['facture', 'Facturé']]) +
+      sel('av', 'Avancement', [['0', 'Pas commencé (0 %)'], ['encours', 'En cours (1 à 99 %)'], ['100', 'Fini (100 %)']]) +
+      sel('alerte', 'À surveiller', [mod('discussion') ? ['messages', 'Messages non lus'] : null, mod('materiel') ? ['materiel', 'Matériel demandé'] : null,
+        ['sansdate', 'Sans date'], ['sanstech', 'Sans technicien']].filter(Boolean)) +
+      '<label class="field filtre"><span>Trier par</span><select data-filtre="tri">' +
+      [['', 'Ordre habituel'], ['date', 'Date : la plus proche d\'abord'], ['date-desc', 'Date : la plus récente d\'abord'], ['commune', 'Commune (A → Z)'],
+        ['client', 'Client (A → Z)'], ['av', 'Avancement : le moins avancé d\'abord'], ['av-desc', 'Avancement : le plus avancé d\'abord']]
+        .map((o) => '<option value="' + o[0] + '"' + ((f.tri || '') === o[0] ? ' selected' : '') + '>' + o[1] + '</option>').join('') + '</select></label>' +
+      '</div><div class="actions" style="margin-top:4px"><button type="button" class="btn small" data-filtres-effacer>Effacer les filtres</button></div></details>';
+  }
+  const filtresDe = (cle) => ((S.filtres || {})[cle]) || {};
+  /** Un filtre qui vise les chantiers terminés les fait apparaître, même masqués */
+  const filtresElargissent = (f) => f.etat === 'termine' || f.etat === 'facture' || f.av === '100';
+  /** Bornes de la période choisie (dates ISO), ou null */
+  function periodeDe(f) {
+    const t = today();
+    const lundi = lundiDe(t);
+    const debMois = t.slice(0, 8) + '01';
+    const moisSuiv = (iso) => { const d = new Date(iso + 'T12:00:00'); d.setMonth(d.getMonth() + 1, 1); return isoLocal(d); };
+    switch (f.periode) {
+      case 'semaine': return [lundi, addDays(lundi, 6)];
+      case 'mois': return [debMois, addDays(moisSuiv(debMois), -1)];
+      case 'moisprochain': { const m = moisSuiv(debMois); return [m, addDays(moisSuiv(m), -1)]; }
+      case 'avenir': return [addDays(t, 1), '9999-12-31'];
+      case 'passes': return ['0000-01-01', addDays(t, -1)];
+      case 'perso': return f.du || f.au ? [f.du || '0000-01-01', f.au || '9999-12-31'] : null;
+      default: return null;
+    }
+  }
+  /** La carte passe-t-elle les filtres ? */
+  function passeFiltres(c, f) {
+    const x = c.dataset;
+    const per = periodeDe(f);
+    if (per) {
+      if (!x.fdebut) return false;
+      // « À venir » : commence après aujourd'hui ; « Passés » : fini avant aujourd'hui ; sinon le chantier chevauche la période
+      if (f.periode === 'avenir' ? x.fdebut < per[0] : f.periode === 'passes' ? x.ffin > per[1] : (x.fdebut > per[1] || x.ffin < per[0])) return false;
+    }
+    if (f.commune && x.fcommune !== f.commune) return false;
+    if (f.zone && x.fzone !== f.zone) return false;
+    if (f.client && x.fclient !== f.client) return false;
+    if (f.tech && (f.tech === 'aucun' ? x.ftechs !== '' : x.ftechs.split(',').indexOf(f.tech) < 0)) return false;
+    if (f.etat && x.fetat !== f.etat) return false;
+    if (f.av && x.fav !== f.av) return false;
+    if (f.alerte && x.falertes.split(' ').indexOf(f.alerte) < 0) return false;
+    return true;
+  }
+  /** Trie les cartes de chaque groupe ; « Ordre habituel » remet l'ordre d'origine */
+  function trierCartes(conteneurs, tri) {
+    const cleTri = {
+      date: (c) => c.dataset.fdebut || '9999', 'date-desc': (c) => c.dataset.ffin || '',
+      commune: (c) => c.dataset.fcommune || '~', client: (c) => c.dataset.fclient || '~',
+      av: (c) => Number(c.dataset.favn), 'av-desc': (c) => Number(c.dataset.favn)
+    }[tri];
+    conteneurs.forEach((g) => {
+      const cartes = Array.from(g.querySelectorAll(':scope > .terrain-card'));
+      cartes.forEach((c, i) => { if (c.dataset.ordre === undefined) c.dataset.ordre = i; });
+      cartes.sort((a, b) => {
+        if (!cleTri) return a.dataset.ordre - b.dataset.ordre;
+        const ka = cleTri(a), kb = cleTri(b);
+        const r = ka < kb ? -1 : ka > kb ? 1 : a.dataset.ordre - b.dataset.ordre;
+        return tri === 'date-desc' || tri === 'av-desc' ? -r : r;
+      }).forEach((c) => g.appendChild(c));
+    });
+  }
+  /** Met à jour le bandeau (nombre de filtres actifs, chantiers trouvés) */
+  function majBandeau(cle, n) {
+    const b = $('#' + cle + '-filtrage');
+    if (!b) return;
+    const actifs = FILTRES.filter((k) => filtresDe(cle)[k]).length;
+    const nb = b.querySelector('[data-filtres-nb]');
+    nb.textContent = actifs ? actifs + ' actif' + (actifs > 1 ? 's' : '') : 'aucun';
+    nb.classList.toggle('orange', !!actifs);
+    b.querySelector('[data-filtres-compte]').textContent = '· ' + n + ' chantier' + (n > 1 ? 's' : '');
+  }
+  function brancherFiltres(cle, refiltrer) {
+    const b = $('#' + cle + '-filtrage');
+    if (!b) return;
+    const f = S.filtres[cle];
+    b.ontoggle = () => { f.ouvert = b.open; };
+    b.querySelectorAll('[data-filtre]').forEach((el) => {
+      el.onchange = () => {
+        f[el.dataset.filtre] = el.value;
+        if (el.dataset.filtre === 'periode') b.querySelectorAll('[data-perso]').forEach((x) => { x.hidden = el.value !== 'perso'; });
+        refiltrer();
+      };
+    });
+    b.querySelector('[data-filtres-effacer]').onclick = () => {
+      FILTRES.concat(['du', 'au', 'tri']).forEach((k) => { delete f[k]; });
+      b.querySelectorAll('[data-filtre]').forEach((el) => { el.value = ''; });
+      b.querySelectorAll('[data-perso]').forEach((x) => { x.hidden = true; });
+      refiltrer();
+    };
+  }
+
   function vueTerrain() {
-    const moi = S.data.user.email;
-    const ds = S.data.dossiers.filter((d) => ouvert(d) && (['planifie', 'en_cours'].indexOf(d.etape) >= 0 || (d.dateDebut && ['commande', 'materiel'].indexOf(d.etape) >= 0)))
+    // Un chantier à 100 % compte comme terminé dans cette liste, même s'il n'est pas encore passé « À facturer »
+    const a100 = (d) => (Number(d.avancement) || 0) >= 100;
+    const enCours = S.data.dossiers.filter((d) => ouvert(d) && !a100(d) && (['planifie', 'en_cours'].indexOf(d.etape) >= 0 || (d.dateDebut && ['commande', 'materiel'].indexOf(d.etape) >= 0)))
       .sort((a, b) => ((a.dateDebut || 'z') < (b.dateDebut || 'z') ? -1 : 1));
-    const miens = ds.filter((d) => (d.techniciens || '').split(',').indexOf(moi) >= 0);
-    const autres = ds.filter((d) => miens.indexOf(d) < 0);
-    const carte = (d) => '<a class="terrain-card" href="#/terrain/' + d.id + '"><div class="t">' + esc(nomChantier(d)) + '</div>' +
-      '<div class="when">' + (datesChantier(d) || 'date à définir') + (d.lieu ? ' · ' + esc(d.lieu) : '') + '</div>' +
-      '<div class="progress-line"><div class="progress"><span style="width:' + (Number(d.avancement) || 0) + '%"></span></div><strong>' + (Number(d.avancement) || 0) + ' %</strong></div></a>';
-    return '<div class="page-head"><div><h1>Infos chantiers</h1><p>Touchez un chantier pour noter l\'avancement.</p></div></div>' +
-      (miens.length ? miens.map(carte).join('') : (autres.length ? '' : vide('Aucun chantier planifié pour l\'instant.'))) +
-      (autres.length ? '<h2 class="section-title">' + (miens.length ? 'Autres chantiers' : 'Chantiers planifiés') + '</h2>' + autres.map(carte).join('') : '');
+    // Chantiers terminés (à 100 %, à facturer ou facturés) : masqués par défaut, du plus récent au plus ancien
+    const finDe = (d) => d.dateFinChantier || d.dateCloture || d.dateFin || '';
+    const termines = S.data.dossiers.filter((d) => ((d.etape === 'termine' || d.etape === 'facture') && (d.dateDebut || d.dateFinChantier)) ||
+      (a100(d) && ['planifie', 'en_cours', 'commande', 'materiel'].indexOf(d.etape) >= 0 && ouvert(d)))
+      .sort((a, b) => (finDe(a) > finDe(b) ? -1 : 1));
+    const miens = enCours.filter((d) => (d.techniciens || '').split(',').indexOf(moi()) >= 0);
+    const autres = enCours.filter((d) => miens.indexOf(d) < 0);
+    const carte = (d) => {
+      const fini = d.etape === 'termine' || d.etape === 'facture' || a100(d);
+      const dem = mod('materiel') ? S.data.commandes.filter((c) => c.dossierId === d.id && !passee(c)).length : 0;
+      const texte = sansAccent([nomChantier(d), nomClient(d), d.lieu, d.chantier, d.numCommande, d.numDevis,
+        (d.techniciens || '').split(',').filter(Boolean).map(nomUser).join(' ')].join(' '));
+      return '<a class="terrain-card" href="#/terrain/' + d.id + '" data-texte="' + esc(texte) + '"' + attrsFiltre(d, fini) + '><div class="t">' + esc(nomChantier(d)) + '</div>' +
+        '<div class="when">' + (fini ? (d.etape === 'facture' ? 'Facturé' : d.etape === 'termine' ? 'Terminé' : 'À 100 %') + (finDe(d) ? ' le ' + fr(finDe(d)) : '') : (datesChantier(d) || 'date à définir')) + (d.lieu ? ' · ' + esc(d.lieu) : '') + '</div>' +
+        (d.zone || dem || (S.data.nonLus || {})[d.id] || fini ? '<div style="margin:-4px 0 10px">' + (fini ? pillEtape(d) + ' ' : '') + pillMessages(d.id) + ' ' + pillZone(d.zone, d.distanceKm) + (dem ? ' <span class="pill orange">' + dem + ' demande(s) de matériel</span>' : '') + '</div>' : '') +
+        '<div class="progress-line"><div class="progress"><span style="width:' + (Number(d.avancement) || 0) + '%"></span></div><strong>' + (Number(d.avancement) || 0) + ' %</strong></div></a>';
+    };
+    const voir = !!S.terrainTermines;
+    return '<div class="page-head"><div><h1>Infos chantiers</h1><p>Touchez un chantier pour noter l\'avancement.</p></div>' +
+      (termines.length ? '<div class="actions"><button type="button" class="btn' + (voir ? ' primary' : '') + '" id="terrain-termines" aria-pressed="' + voir + '">' +
+        (voir ? 'Masquer' : 'Afficher') + ' les chantiers terminés (' + termines.length + ')</button></div>' : '') + '</div>' +
+      '<div class="loupe" style="margin-bottom:16px"><svg class="loupe-ico" width="20" height="20" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7" fill="none" stroke="currentColor" stroke-width="2"/><path d="M20 20l-4-4" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>' +
+      '<input type="search" id="terrain-q" placeholder="Rechercher un chantier : client, commune, technicien, n° de devis…" aria-label="Rechercher un chantier" autocomplete="off" value="' + esc(S.terrainQ || '') + '"></div>' +
+      barreFiltres('terrain', enCours.concat(termines)) +
+      '<div id="terrain-liste">' +
+      (miens.length ? '<div class="terrain-groupe"><h2 class="section-title" style="margin-top:0">Mes chantiers</h2>' + miens.map(carte).join('') + '</div>' : '') +
+      (autres.length ? '<div class="terrain-groupe"><h2 class="section-title"' + (miens.length ? '' : ' style="margin-top:0"') + '>' + (miens.length ? 'Autres chantiers' : 'Chantiers en cours et planifiés') + '</h2>' + autres.map(carte).join('') + '</div>' : '') +
+      (termines.length ? '<div class="terrain-groupe" data-groupe="termines"><h2 class="section-title">Chantiers terminés</h2>' + termines.map(carte).join('') + '</div>' : '') +
+      '</div>' +
+      '<p class="muted small" id="terrain-vide" hidden>' + (enCours.length || termines.length ? 'Aucun chantier ne correspond.' : 'Aucun chantier planifié pour l\'instant.') + '</p>';
+  }
+  /** Liste des chantiers : recherche à plusieurs mots ; les terminés n'apparaissent que sur demande (la recherche les inclut) */
+  function filtrerTerrain() {
+    const mots = motsDe(S.terrainQ || '');
+    const f = filtresDe('terrain');
+    const voirFinis = S.terrainTermines || mots.length || filtresElargissent(f);
+    const groupes = Array.from(document.querySelectorAll('#terrain-liste .terrain-groupe'));
+    trierCartes(groupes, f.tri);
+    let n = 0;
+    groupes.forEach((g) => {
+      let vus = 0;
+      g.querySelectorAll('.terrain-card').forEach((c) => {
+        const ok = (!c.dataset.ffini || voirFinis) && mots.every((m) => c.dataset.texte.indexOf(m) >= 0) && passeFiltres(c, f);
+        c.hidden = !ok;
+        if (ok) vus++;
+      });
+      g.hidden = !vus;
+      n += vus;
+    });
+    majBandeau('terrain', n);
+    const v = $('#terrain-vide');
+    if (v) v.hidden = n > 0;
+  }
+
+  function vueTableauTech() {
+    const t = today();
+    // Comme sur l'écran « Chantiers » : un chantier à 100 % compte comme terminé
+    const fini = (d) => d.etape === 'termine' || (Number(d.avancement) || 0) >= 100;
+    const enCours = S.data.dossiers.filter((d) => ouvert(d) && !fini(d) && (['planifie', 'en_cours'].indexOf(d.etape) >= 0 || (d.dateDebut && ['commande', 'materiel'].indexOf(d.etape) >= 0)));
+    const termines = S.data.dossiers.filter((d) => ouvert(d) && fini(d) && (d.etape === 'termine' || ['planifie', 'en_cours', 'commande', 'materiel'].indexOf(d.etape) >= 0));
+    const aLui = (d) => (d.techniciens || '').split(',').indexOf(moi()) >= 0;
+    const auJour = (d) => interventionsDe(d.id).some((x) => joursPeriode(x).some((j) => j.date === t));
+    const tri = (a, b) => (auJour(b) - auJour(a)) || (aLui(b) - aLui(a)) || ((a.dateDebut || 'z') < (b.dateDebut || 'z') ? -1 : 1);
+    const ajd = enCours.filter((d) => auJour(d) && aLui(d));
+    const nonLus = totalNonLus();
+    const demandes = S.data.commandes.filter((c) => !passee(c) && c.demandePar === (S.data.user.nom || S.data.user.email)).length;
+    const p = pointageDe(moi(), t);
+    const carte = (d) => {
+      const techs = (d.techniciens || '').split(',').filter(Boolean);
+      const texte = sansAccent([nomChantier(d), nomClient(d), d.lieu, d.numCommande, d.numDevis, techs.map(nomUser).join(' ')].join(' '));
+      const filtres = [aLui(d) ? 'miens' : '', auJour(d) ? 'jour' : '', (S.data.nonLus || {})[d.id] ? 'messages' : '', fini(d) ? 'termines' : 'encours'].join(' ');
+      return '<a class="terrain-card" href="#/terrain/' + d.id + '" data-texte="' + esc(texte) + '" data-filtres="' + filtres + '"' + attrsFiltre(d, fini(d)) + '>' +
+        '<div class="t">' + esc(nomChantier(d)) + (auJour(d) ? ' <span class="pill orange">Aujourd\'hui</span>' : '') + '</div>' +
+        '<div class="when">' + esc(nomClient(d)) + (d.lieu ? ' · ' + esc(d.lieu) : '') + '</div>' +
+        '<div class="when">' + (d.etape === 'termine' ? 'Terminé ' + fr(d.dateFinChantier) : fini(d) ? 'À 100 %' : (datesChantier(d) || 'date à définir')) +
+        (techs.length ? ' · ' + techs.map((e) => esc(prenom(e))).join(', ') : '') + '</div>' +
+        '<div style="margin:-4px 0 10px">' + pillMessages(d.id) + ' ' + pillZone(d.zone, d.distanceKm) + '</div>' +
+        '<div class="progress-line"><div class="progress"><span style="width:' + (Number(d.avancement) || 0) + '%"></span></div><strong>' + (Number(d.avancement) || 0) + ' %</strong></div></a>';
+    };
+    const tuile = (n, lib, filtre, alerte) => (filtre ? '<button type="button" data-techfiltre="' + filtre + '"' : '<div') + ' class="stat' + (alerte && n ? ' alert' : '') + '">' +
+      '<div class="n">' + n + '</div><div class="l">' + lib + '</div>' + (filtre ? '</button>' : '</div>');
+    return '<div class="page-head"><div><h1>Bonjour ' + esc(prenom(moi())) + '</h1><p>' + fr(t, true) + '</p></div>' + (modActif('sav') ? '<div class="actions">' + boutonSav() + '</div>' : '') + '</div>' +
+      (mod('presences') && !p && jourTravaille(t) && !congeDuJour(moi(), t) ? '<a class="note-orange" href="#/journee" style="display:block;text-decoration:none">📋 Ta journée n\'est pas encore déclarée. <strong>La remplir</strong></a>' : '') +
+      carteNotifs() + carteMessages() + '<div style="height:16px"></div>' +
+      '<div class="loupe" style="margin-bottom:16px"><input type="search" id="tech-q" placeholder="Rechercher un chantier : client, commune, n° de commande…" aria-label="Rechercher un chantier" autocomplete="off" value="' + esc(S.techQ || '') + '"></div>' +
+      '<div class="stats tech" id="tech-tuiles" style="margin-bottom:16px">' +
+      tuile(ajd.length, 'chantier(s) pour moi aujourd\'hui', 'jour', false) +
+      tuile(enCours.filter(aLui).length, 'mes chantiers en cours', 'miens', false) +
+      (mod('discussion') ? tuile(nonLus, 'message(s) non lu(s)', 'messages', true) : '') +
+      (mod('materiel') ? tuile(demandes, 'demande(s) de matériel en attente', '', false) : '') + '</div>' +
+      '<div class="actions" role="group" aria-label="Filtrer les chantiers" style="margin-bottom:12px" id="tech-filtres">' +
+      [['encours', 'En cours (' + enCours.length + ')'], ['miens', 'Les miens'], ['jour', 'Aujourd\'hui'], ['messages', 'Messages non lus'], ['termines', 'Terminés (' + termines.length + ')']]
+        .filter((f) => f[0] !== 'messages' || mod('discussion')).map((f) => '<button type="button" class="btn small' + ((S.techFiltre || 'encours') === f[0] ? ' primary' : '') + '" data-techfiltre="' + f[0] + '">' + f[1] + '</button>').join('') + '</div>' +
+      barreFiltres('tech', enCours.concat(termines)) +
+      '<div id="tech-liste">' + enCours.slice().sort(tri).map(carte).join('') + termines.map(carte).join('') + '</div>' +
+      '<p class="muted small" id="tech-vide" hidden>Aucun chantier ne correspond.</p>';
+  }
+  function filtrerTech() {
+    const mots = motsDe(S.techQ || '');
+    const f = S.techFiltre || 'encours';
+    const ff = filtresDe('tech');
+    trierCartes([$('#tech-liste')].filter(Boolean), ff.tri);
+    let n = 0;
+    document.querySelectorAll('#tech-liste .terrain-card').forEach((c) => {
+      const tags = c.dataset.filtres.split(' ');
+      // La recherche (et un filtre sur les chantiers terminés) porte sur tous les chantiers, terminés compris
+      const okFiltre = mots.length || filtresElargissent(ff) ? true : f === 'termines' ? tags.indexOf('termines') >= 0
+        : f === 'messages' ? tags.indexOf('messages') >= 0 : tags.indexOf('encours') >= 0 && (f === 'encours' || tags.indexOf(f) >= 0);
+      const ok = okFiltre && mots.every((m) => c.dataset.texte.indexOf(m) >= 0) && passeFiltres(c, ff);
+      c.hidden = !ok;
+      if (ok) n++;
+    });
+    majBandeau('tech', n);
+    const v = $('#tech-vide');
+    if (v) v.hidden = n > 0;
+  }
+
+
+  function vueJournee(dateParam, emailParam) {
+    const t = today();
+    const date = dateParam && /^\d{4}-\d{2}-\d{2}$/.test(dateParam) && dateParam <= t ? dateParam : t;
+    const email = estAdmin() && emailParam ? emailParam : moi();
+    const pourAutre = email !== moi();
+    const p = pointageDe(email, date);
+    const cg = congeDuJour(email, date);
+    const prevus = chantiersPrevus(email, date);
+    // Chantiers proposés : ni terminés ni à 100 % (sauf s'ils sont déjà choisis dans la journée enregistrée)
+    const dejaChoisis = p && p.statut === 'present' ? lieuxDe(p).map((l) => l.dossierId).filter(Boolean) : [];
+    const chantiers = S.data.dossiers.filter((d) => dejaChoisis.indexOf(d.id) >= 0 ||
+      (ouvert(d) && d.etape !== 'termine' && (Number(d.avancement) || 0) < 100 && (['planifie', 'en_cours'].indexOf(d.etape) >= 0 || d.dateDebut)))
+      .sort((a, b) => (nomChantier(a) < nomChantier(b) ? -1 : 1));
+    const texteDe = (d) => sansAccent([nomChantier(d), nomClient(d), d.lieu, d.chantier, d.numDevis, d.numCommande].join(' '));
+    // En tête : les chantiers inscrits dans l'agenda ce jour-là (les siens d'abord), puis ses autres chantiers, puis le reste
+    const auJour = (d) => interventionsDe(d.id).some((x) => joursPeriode(x).some((j) => j.date === date));
+    const aLui = (d) => (d.techniciens || '').split(',').indexOf(email) >= 0;
+    const groupeAgenda = chantiers.filter(auJour).sort((a, b) => aLui(b) - aLui(a));
+    const groupeMiens = chantiers.filter((d) => !auJour(d) && aLui(d));
+    const groupeAutres = chantiers.filter((d) => !auJour(d) && !aLui(d));
+    let lieux = p && p.statut === 'present' ? lieuxDe(p) : prevus.map((d) => ({ dossierId: d.id }));
+    if (!lieux.length) lieux = [{ dossierId: '' }];
+    const opt = (d, sel) => '<option value="' + d.id + '"' + (sel === d.id ? ' selected' : '') + '>' + esc(nomChantier(d)) + (d.lieu ? ' – ' + esc(d.lieu) : '') + '</option>';
+    // Avec une recherche, seuls les chantiers qui contiennent tous les mots restent (le chantier déjà choisi reste toujours)
+    const groupe = (lib, liste, sel, mots) => {
+      const l = liste.filter((d) => d.id === sel || (mots || []).every((m) => texteDe(d).indexOf(m) >= 0));
+      return l.length ? '<optgroup label="' + esc(lib) + '">' + l.map((d) => opt(d, sel)).join('') + '</optgroup>' : '';
+    };
+    const optionsChantier = (sel, mots) => {
+      const corps = groupe('Dans l\'agenda le ' + fr(date), groupeAgenda, sel, mots) +
+        groupe(estAdmin() && email !== moi() ? 'Ses autres chantiers' : 'Mes autres chantiers', groupeMiens, sel, mots) +
+        groupe('Autres chantiers', groupeAutres, sel, mots);
+      return '<option value="">' + (mots && mots.length ? (corps ? 'Choisir parmi les chantiers trouvés…' : 'Aucun chantier trouvé') : 'Choisir un chantier…') + '</option>' + corps +
+        '<option value="__autre"' + (sel === '__autre' ? ' selected' : '') + '>Autre lieu (dépôt, fournisseur…)</option>';
+    };
+    S.optionsJournee = optionsChantier;
+    // Pour la recherche à suggestions : chantiers dans l'ordre des groupes, puis « Autre lieu »
+    const enItem = (g) => (d) => ({ id: d.id, titre: nomChantier(d), sous: [nomClient(d) !== nomChantier(d) ? nomClient(d) : '', d.lieu].filter(Boolean).join(' · '), texte: texteDe(d), groupe: g });
+    S.itemsJournee = [].concat(
+      groupeAgenda.map(enItem('Dans l\'agenda le ' + fr(date))),
+      groupeMiens.map(enItem(estAdmin() && email !== moi() ? 'Ses autres chantiers' : 'Mes autres chantiers')),
+      groupeAutres.map(enItem('Autres chantiers')),
+      [{ id: '__autre', titre: 'Autre lieu (dépôt, fournisseur…)', sous: 'Taper l\'adresse ensuite', texte: '', toujours: true }]);
+    const nomDe = (id) => { const d = id && id !== '__autre' && parId(id); return d ? nomChantier(d) : id === '__autre' ? 'Autre lieu (dépôt, fournisseur…)' : ''; };
+    const ligneLieu = (l) => '<div class="lieu-ligne" data-lieu' + (l.lat && !l.dossierId ? ' data-lat="' + esc(l.lat) + '" data-lng="' + esc(l.lng) + '"' : '') + '>' +
+      '<div><div class="loupe loupe-petite"><svg class="loupe-ico" width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7" fill="none" stroke="currentColor" stroke-width="2"/><path d="M20 20l-4-4" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>' +
+      '<input type="search" name="lieu_q" placeholder="Taper le client, la commune… ou toucher pour la liste" aria-label="Chantier" autocomplete="off" value="' + esc(nomDe(l.dossierId || (l.libelle ? '__autre' : ''))) + '"></div>' +
+      '<select name="lieu_chantier" aria-label="Chantier" hidden>' + optionsChantier(l.dossierId || (l.libelle ? '__autre' : '')) + '</select>' +
+      '<input type="text" name="lieu_adresse" placeholder="Adresse ou commune du lieu" value="' + esc(!l.dossierId ? (l.libelle || '') : '') + '" style="margin-top:6px"' + (l.dossierId || !l.libelle ? ' hidden' : '') + '>' +
+      '<div class="lieu-temps"><select name="lieu_temps" aria-label="Temps passé">' +
+      [['journee', 'Toute la journée'], ['matin', 'Le matin'], ['apres_midi', 'L\'après-midi'], ['heures', 'Nombre d\'heures…']]
+        .map((o) => '<option value="' + o[0] + '"' + ((l.temps || 'journee') === o[0] ? ' selected' : '') + '>' + o[1] + '</option>').join('') + '</select>' +
+      '<input type="number" name="lieu_heures" min="0.5" max="14" step="0.5" inputmode="decimal" placeholder="Heures" value="' + esc(l.temps === 'heures' ? l.heures : '') + '"' + (l.temps === 'heures' ? '' : ' hidden') + ' aria-label="Nombre d\'heures"></div></div>' +
+      '<button type="button" class="btn ghost danger" data-retirer-lieu aria-label="Retirer ce lieu">✕</button></div>';
+    const hist = [];
+    for (let i = 0; i < 14; i++) {
+      const j = addDays(t, -i);
+      const pj = pointageDe(email, j);
+      const cj = congeDuJour(email, j);
+      const js = new Date(j + 'T12:00:00').getDay();
+      if (!pj && !cj && (js === 0 || js === 6)) continue;
+      hist.push('<li><span>' + fr(j, true) + '</span><span style="text-align:right">' +
+        (pj ? resumePointage(pj) : cj ? '<span class="pill grey">' + esc(cj.motif) + '</span>' : '<span class="ko-dot">Non déclaré</span>') +
+        (j !== date ? ' <a class="btn ghost small" href="#/journee/' + j + (pourAutre ? '/' + encodeURIComponent(email) : '') + '">' + (pj ? 'Modifier' : 'Remplir') + '</a>' : '') + '</span></li>');
+    }
+    return (pourAutre ? '<a class="back" href="#/equipe">← Équipe</a>' : '') +
+      '<div class="page-head"><div><h1>' + (pourAutre ? 'Journée de ' + esc(nomUser(email)) : 'Ma journée') + '</h1><p>' + fr(date, true) + (date === t ? ' · aujourd\'hui' : '') + '</p></div>' +
+      '<div class="actions"><input type="date" id="j-date" value="' + date + '" max="' + t + '" aria-label="Choisir le jour"></div></div>' +
+      (cg ? '<div class="note-orange">Absence validée ' + periodeConge(cg) + ' : ' + esc(cg.motif) + '.</div>' : '') +
+      (p ? '<div class="card" style="margin-bottom:16px"><div class="recap-jour"><strong>Déjà enregistré :</strong> ' + resumePointage(p) +
+        (p.distanceKm ? ' <span class="muted small">(' + String(p.distanceKm).replace('.', ',') + ' km à vol d\'oiseau)</span>' : '') + '</div></div>' : '') +
+      '<form class="card" id="f-journee" data-date="' + date + '" data-email="' + esc(email) + '">' +
+      '<div class="choix-jour" role="radiogroup" aria-label="Présence">' +
+      '<label><input type="radio" name="statut" value="present"' + (!p || p.statut === 'present' ? ' checked' : '') + '><span>J\'étais présent</span></label>' +
+      '<label><input type="radio" name="statut" value="absent"' + (p && p.statut === 'absent' ? ' checked' : '') + '><span>J\'étais absent</span></label></div>' +
+      '<div data-pane="present"><div class="field"><span>Où es-tu intervenu ?</span>' +
+      (prevus.length && !p ? '<small style="margin:-2px 0 8px">D\'après le planning : ' + prevus.map((d) => esc(nomChantier(d))).join(', ') + '.</small>' : '') +
+      '<div class="lieux" data-lieux>' + lieux.map(ligneLieu).join('') + '</div>' +
+      '<div class="actions"><button type="button" class="btn small" data-ajout-lieu>+ Un autre chantier</button>' +
+      '<button type="button" class="btn small" data-ma-position>📍 Utiliser ma position actuelle</button></div>' +
+      '<small style="margin-top:8px">Pour chaque lieu, indique le temps passé : ça sert à compter les heures de l\'équipe sur chaque chantier.</small></div></div>' +
+      '<div data-pane="absent" hidden>' + champ('Motif', '<select name="motif">' + motifsAbsence().map((m) => '<option' + (p && p.motif === m ? ' selected' : '') + '>' + esc(m) + '</option>').join('') + '</select>',
+        'Pour des congés à venir, faites plutôt une <a href="#/conges">demande d\'absence</a>.') + '</div>' +
+      champ('Commentaire (facultatif)', '<textarea name="commentaire" rows="2" placeholder="Une précision sur la journée…">' + esc(p ? p.commentaire : '') + '</textarea>') +
+      '<template id="tpl-lieu">' + ligneLieu({ dossierId: '' }) + '</template>' +
+      '<button class="btn primary big" type="submit">Enregistrer ma journée</button>' +
+      '<p class="muted small" style="margin:10px 0 0">La distance est calculée à vol d\'oiseau depuis ' + esc(S.data.reglages.departNom || 'le point de départ') + '. Si tu passes sur plusieurs chantiers, la zone retenue est celle du plus éloigné.</p></form>' +
+      '<div class="card"><h2>Mes 2 dernières semaines</h2><ul class="mini-list jours-liste">' + hist.join('') + '</ul></div>';
+  }
+
+  function brancherJournee() {
+    const f = $('#f-journee');
+    if (!f) return;
+    $('#j-date').onchange = (ev) => {
+      const v = ev.target.value;
+      if (v) location.hash = '#/journee/' + v + (f.dataset.email !== moi() ? '/' + encodeURIComponent(f.dataset.email) : '');
+    };
+    const maj = () => {
+      const st = f.querySelector('input[name=statut]:checked').value;
+      f.querySelectorAll('[data-pane]').forEach((x) => { x.hidden = x.dataset.pane !== st; });
+    };
+    f.querySelectorAll('input[name=statut]').forEach((r) => { r.onchange = maj; });
+    maj();
+    const zone = f.querySelector('[data-lieux]');
+    zone.onchange = (ev) => {
+      if (ev.target.name === 'lieu_temps') {
+        const h = ev.target.closest('[data-lieu]').querySelector('[name=lieu_heures]');
+        h.hidden = ev.target.value !== 'heures';
+        if (!h.hidden) h.focus();
+        return;
+      }
+      if (ev.target.name !== 'lieu_chantier') return;
+      const l = ev.target.closest('[data-lieu]');
+      const adr = l.querySelector('[name=lieu_adresse]');
+      adr.hidden = ev.target.value !== '__autre';
+      if (!adr.hidden) adr.focus();
+      delete l.dataset.lat; delete l.dataset.lng;
+    };
+    // Chaque ligne : on tape, les chantiers qui correspondent s'affichent dessous, un toucher choisit
+    const brancherLigne = (l) => {
+      const q = l.querySelector('[name=lieu_q]');
+      if (!q || q.dataset.branche) return;
+      q.dataset.branche = '1';
+      q.dataset.choisi = q.value;
+      const sel = l.querySelector('[name=lieu_chantier]');
+      suggestions(q, {
+        toutAuFocus: true, max: 80,
+        items: () => S.itemsJournee || [],
+        // Tant que le champ montre le chantier choisi, on propose toute la liste
+        requete: () => (q.value === q.dataset.choisi ? '' : q.value),
+        choisir: (it) => {
+          if (!sel.querySelector('option[value="' + it.id + '"]')) sel.innerHTML = S.optionsJournee(it.id);
+          sel.value = it.id;
+          q.value = q.dataset.choisi = it.titre;
+          sel.dispatchEvent(new Event('change', { bubbles: true }));
+          q.blur();
+        }
+      });
+      // Champ vidé : plus de chantier choisi
+      q.addEventListener('input', () => { if (!q.value.trim() && sel.value) { sel.value = ''; sel.dispatchEvent(new Event('change', { bubbles: true })); } });
+      // On sélectionne tout le texte au toucher, pour retaper facilement
+      q.addEventListener('focus', () => { if (sel.value) q.select(); });
+    };
+    zone.querySelectorAll('[data-lieu]').forEach(brancherLigne);
+    new MutationObserver(() => zone.querySelectorAll('[data-lieu]').forEach(brancherLigne)).observe(zone, { childList: true });
+    zone.onclick = (ev) => {
+      const b = ev.target.closest('[data-retirer-lieu]');
+      if (b) { b.closest('[data-lieu]').remove(); if (!zone.children.length) zone.insertAdjacentHTML('beforeend', $('#tpl-lieu').innerHTML); }
+    };
+    // Deuxième lieu : on propose matin pour le premier et après-midi pour le second (modifiable)
+    const ajouterLieu = () => {
+      const avant = zone.querySelectorAll('[data-lieu]');
+      zone.insertAdjacentHTML('beforeend', $('#tpl-lieu').innerHTML);
+      if (avant.length === 1 && avant[0].querySelector('[name=lieu_temps]').value === 'journee') {
+        avant[0].querySelector('[name=lieu_temps]').value = 'matin';
+        zone.lastElementChild.querySelector('[name=lieu_temps]').value = 'apres_midi';
+      }
+      return zone.lastElementChild;
+    };
+    f.querySelector('[data-ajout-lieu]').onclick = () => ajouterLieu();
+    f.querySelector('[data-ma-position]').onclick = () => essayer(async () => {
+      const pos = await maPosition();
+      const l = ajouterLieu();
+      l.dataset.lat = pos.lat; l.dataset.lng = pos.lng;
+      l.querySelector('[name=lieu_chantier]').value = '__autre';
+      const lq = l.querySelector('[name=lieu_q]');
+      if (lq) lq.value = lq.dataset.choisi = 'Autre lieu (dépôt, fournisseur…)';
+      const adr = l.querySelector('[name=lieu_adresse]');
+      adr.hidden = false; adr.value = 'Position du téléphone (' + new Date().toTimeString().slice(0, 5) + ')';
+      toast('Position ajoutée');
+    });
+    f.onsubmit = (ev) => {
+      ev.preventDefault();
+      essayer(async () => {
+        const st = f.querySelector('input[name=statut]:checked').value;
+        const lieux = Array.from(zone.querySelectorAll('[data-lieu]')).map((l) => {
+          const v = l.querySelector('[name=lieu_chantier]').value;
+          const adr = l.querySelector('[name=lieu_adresse]').value.trim();
+          const t = { temps: l.querySelector('[name=lieu_temps]').value, heures: l.querySelector('[name=lieu_heures]').value };
+          if (t.temps === 'heures' && !(Number(String(t.heures).replace(',', '.')) > 0)) throw new Error('Indique le nombre d\'heures passées.');
+          if (v && v !== '__autre') return Object.assign({ dossierId: v }, t);
+          if (l.dataset.lat) return Object.assign({ libelle: adr || 'Position du téléphone', lat: l.dataset.lat, lng: l.dataset.lng }, t);
+          if (adr) return Object.assign({ libelle: adr, adresse: adr }, t);
+          return null;
+        }).filter(Boolean);
+        if (st === 'present' && !lieux.length) throw new Error('Choisis au moins un chantier ou indique un lieu.');
+        const r = await agir('enregistrerPointage', {
+          date: f.dataset.date, email: f.dataset.email, statut: st, lieux,
+          motif: f.querySelector('[name=motif]').value, commentaire: f.querySelector('[name=commentaire]').value.trim()
+        });
+        const z = r && r.resultat;
+        toast('Journée enregistrée' + (z && z.zone ? ' · ' + (z.zone === 'GD' ? 'grand déplacement' : 'zone ' + z.zone) : ''));
+        await afficher();
+      });
+    };
+  }
+
+  /** Position du téléphone */
+  function maPosition() {
+    return new Promise((ok, ko) => {
+      if (!navigator.geolocation) { ko(new Error('Ce téléphone ne donne pas sa position.')); return; }
+      toast('Recherche de la position…');
+      navigator.geolocation.getCurrentPosition(
+        (p) => ok({ lat: Math.round(p.coords.latitude * 1e6) / 1e6, lng: Math.round(p.coords.longitude * 1e6) / 1e6, precision: Math.round(p.coords.accuracy) }),
+        (e) => ko(new Error(e.code === 1 ? 'Autorisez la localisation pour ce site dans les réglages du téléphone.' : 'Position introuvable. Réessayez dehors ou saisissez l\'adresse.')),
+        { enableHighAccuracy: true, timeout: 20000, maximumAge: 60000 });
+    });
+  }
+
+  /** Congés et absences */
+  function vueConges() {
+    const admin = estAdmin();
+    const tous = (S.data.conges || []).slice().sort((a, b) => (a.dateDebut < b.dateDebut ? 1 : -1));
+    const attente = tous.filter((c) => c.statut === 'demande').sort((a, b) => (a.dateDebut < b.dateDebut ? -1 : 1));
+    const aVenir = tous.filter((c) => c.statut === 'accepte' && c.dateFin >= today()).sort((a, b) => (a.dateDebut < b.dateDebut ? -1 : 1));
+    const ligneC = (c, actions) => '<div class="item"><div class="item-main"><span class="item-title">' + (admin ? esc(nomUser(c.email)) + ' · ' : '') + esc(c.motif) + '</span> ' + pillConge(c) +
+      '<div class="item-meta"><span>' + periodeConge(c) + '</span><span>demandé le ' + fr(c.dateDemande) + '</span>' + (c.decidePar ? '<span>par ' + esc(c.decidePar) + '</span>' : '') + '</div>' +
+      (c.commentaire ? '<div class="item-note">' + esc(c.commentaire) + '</div>' : '') +
+      (c.reponse ? '<div class="item-note"><strong>Réponse :</strong> ' + esc(c.reponse) + '</div>' : '') + '</div>' +
+      (actions ? '<div class="actions">' + actions + '</div>' : '') + '</div>';
+    const phrase = S.data.reglages.phraseConges ? '<div class="note-orange">' + esc(S.data.reglages.phraseConges) + '</div>' : '';
+    if (!admin) {
+      return '<div class="page-head"><div><h1>Mes absences</h1><p>Congés, école, récupération… La demande part à l\'administrateur.</p></div>' +
+        '<div class="actions"><button class="btn primary" data-act="demandeConge">+ Demander une absence</button></div></div>' + phrase +
+        (tous.length ? '<div class="list">' + tous.map((c) => ligneC(c, c.statut === 'demande' ? '<button class="btn ghost danger" data-act="annulerConge" data-id="' + c.id + '">Retirer</button>' : '')).join('') + '</div>'
+          : vide('Aucune demande pour l\'instant.'));
+    }
+    return '<div class="page-head"><div><h1>Congés et absences</h1><p>Demandes des techniciens et absences prévues.</p></div>' +
+      '<div class="actions"><button class="btn" data-act="demandeConge" data-direct="1">+ Saisir une absence validée</button></div></div>' +
+      '<h2 class="section-title" style="margin-top:0">À valider (' + attente.length + ')</h2>' +
+      (attente.length ? '<div class="list">' + attente.map((c) => ligneC(c, '<button class="btn green" data-act="deciderConge" data-id="' + c.id + '" data-v="accepte">Accepter</button>' +
+        '<button class="btn" data-act="deciderConge" data-id="' + c.id + '" data-v="refuse">Refuser</button>' + btnWhatsApp(c.email, 'Au sujet de ta demande d\'absence ' + periodeConge(c) + ' : '))).join('') + '</div>' : vide('Aucune demande en attente.')) +
+      '<h2 class="section-title">Absences à venir (' + aVenir.length + ')</h2>' +
+      (aVenir.length ? '<div class="list">' + aVenir.map((c) => ligneC(c, '<button class="btn ghost danger" data-act="annulerConge" data-id="' + c.id + '">Supprimer</button>')).join('') + '</div>' : vide('Aucune absence prévue.')) +
+      '<h2 class="section-title">Historique</h2>' +
+      (tous.filter((c) => aVenir.indexOf(c) < 0 && attente.indexOf(c) < 0).slice(0, 40).map((c) => ligneC(c, '')).join('') || vide('Rien pour l\'instant.'));
+  }
+
+  /** Trajets : relevé PDF par technicien et par période */
+  function vueTrajets() {
+    const t = today();
+    const debutMois = t.slice(0, 8) + '01';
+    const finMoisDernier = addDays(debutMois, -1);
+    const debutMoisDernier = finMoisDernier.slice(0, 8) + '01';
+    const admin = estAdmin();
+    const moisCourant = (S.data.pointages || []).filter((p) => p.date >= debutMois && (admin || p.email === moi()));
+    const parZone = {};
+    moisCourant.forEach((p) => { if (p.statut === 'present' && p.zone) parZone[p.zone] = (parZone[p.zone] || 0) + 1; });
+    const ordre = zonesTrajet().map((z) => z.nom).concat(['GD']);
+    const zones = Object.keys(parZone).sort((a, b) => ordre.indexOf(a) - ordre.indexOf(b));
+    return '<div class="page-head"><div><h1>' + (admin ? 'Trajets' : 'Mes trajets') + '</h1><p>Relevé jour par jour, avec la distance à vol d\'oiseau depuis ' + esc(S.data.reglages.departNom || 'le point de départ') + ' et la zone.</p></div></div>' +
+      '<form class="card" id="f-trajets">' +
+      (admin ? champ('Technicien', '<select name="email"><option value="">Toute l\'équipe (un PDF, une page par personne)</option>' +
+        techniciens().map((u) => '<option value="' + esc(u.email) + '">' + esc(u.nom || u.email) + '</option>').join('') + '</select>') : '') +
+      '<div class="row2">' + champ('Du', input('du', debutMoisDernier, 'date')) + champ('Au', input('au', finMoisDernier, 'date', 'max="' + t + '"')) + '</div>' +
+      '<div class="actions" style="margin-bottom:14px"><button type="button" class="btn small" data-periode="' + debutMoisDernier + '|' + finMoisDernier + '">Mois dernier</button>' +
+      '<button type="button" class="btn small" data-periode="' + debutMois + '|' + t + '">Ce mois-ci</button>' +
+      '<button type="button" class="btn small" data-periode="' + addDays(lundiDe(t), -7) + '|' + addDays(lundiDe(t), -1) + '">Semaine dernière</button></div>' +
+      '<button class="btn primary" type="submit">Télécharger le PDF</button>' +
+      '<p class="muted small" style="margin:10px 0 0">Le PDF peut être fait à tout moment. ' + (admin ? 'Une copie est rangée dans Google Drive, dossier « Trajets ».' : '') + '</p></form>' +
+      '<div class="card"><h2>Ce mois-ci' + (admin ? ' (toute l\'équipe)' : '') + '</h2>' +
+      (zones.length ? '<ul class="mini-list">' + zones.map((z) => '<li><span>' + esc(libZone(z)) + '</span><strong>' + parZone[z] + ' jour(s)</strong></li>').join('') + '</ul>'
+        : '<p class="muted small" style="margin:0">Aucune journée déclarée ce mois-ci.</p>') + '</div>';
+  }
+
+  /** Équipe : présences de la semaine, technicien par technicien */
+  function vueEquipe(semaine) {
+    const t = today();
+    const lundi = lundiDe(semaine && /^\d{4}-\d{2}-\d{2}$/.test(semaine) ? semaine : t);
+    const jours = [0, 1, 2, 3, 4].map((i) => addDays(lundi, i));
+    const techs = techniciens();
+    const cell = (u, j) => {
+      const p = pointageDe(u.email, j);
+      const cg = congeDuJour(u.email, j);
+      const lien = j <= t ? '<a class="small" href="#/journee/' + j + '/' + encodeURIComponent(u.email) + '">' + (p ? 'modifier' : 'remplir') + '</a>' : '';
+      let html;
+      if (p) html = resumePointage(p);
+      else if (cg) html = '<span class="pill grey">' + esc(cg.motif) + '</span>';
+      else if (j > t) html = chantiersPrevus(u.email, j).map((d) => '<span class="muted">' + esc(nomChantier(d)) + '</span>').join('<br>') || '';
+      else html = '<span class="ko-dot">Non déclaré</span>';
+      return '<td class="jour">' + html + (lien ? '<br>' + lien : '') + '</td>';
+    };
+    return '<div class="page-head"><div><h1>Équipe et présences</h1><p>Semaine du ' + fr(lundi, true) + '</p></div>' +
+      '<div class="actions"><a class="btn" href="#/equipe/' + addDays(lundi, -7) + '">← Semaine précédente</a>' +
+      (lundi < lundiDe(t) ? '<a class="btn" href="#/equipe/' + addDays(lundi, 7) + '">Semaine suivante →</a>' : '') +
+      '<a class="btn" href="#/trajets">Trajets (PDF)</a></div></div>' +
+      (techs.length ? '<div class="card" style="overflow-x:auto"><table class="equipe"><thead><tr><th>Technicien</th>' +
+        jours.map((j) => '<th>' + fr(j, true) + '</th>').join('') + '</tr></thead><tbody>' +
+        techs.map((u) => '<tr><td><strong>' + esc(u.nom || u.email) + '</strong><br>' + btnWhatsApp(u.email, 'Bonjour ' + prenom(u.email) + ', ') +
+          (u.telephone ? '<a class="btn ghost small" href="tel:' + esc(u.telephone) + '">Appeler</a>' : '') + '</td>' + jours.map((j) => cell(u, j)).join('') + '</tr>').join('') +
+        '</tbody></table></div>' : vide('Aucun technicien. Ajoutez-les dans les réglages, avec le rôle « Technicien ».')) +
+      '<p class="muted small">Le rappel « présence » part chaque jour ouvré à ' + esc((mailCfg('presence').heure || '15')) + ' h aux techniciens qui n\'ont pas encore rempli leur journée (sauf s\'ils sont en congé).</p>';
   }
 
   function vueTerrainChantier() {
@@ -1016,7 +1812,7 @@
         (inter.length ? '<p class="muted small" style="margin-bottom:0">Déjà demandé : ' + inter.map((f) => esc(f.pourcentage) + ' %' + (f.faite === 'oui' ? ' (facturé)' : '')).join(', ') + '</p>' : '') + '</div>'
         : '<div class="card"><p style="margin:0"><span class="pill green">Chantier terminé</span> ' + (d.dateFinChantier ? 'le ' + fr(d.dateFinChantier) : '') + '</p></div>') +
       '<div class="card"><h2>PV de réception</h2>' + blocPV(d, S.dossier.documents || []) + '</div>' +
-      '<div class="card"><h2>Documents</h2>' + blocDocuments(d, S.dossier.documents || []) + '</div>' +
+      '<div class="card"><h2>Documents</h2>' + blocDocuments(d, (S.dossier.documents || []).filter((x) => x.type !== 'sav')) + '</div>' +
       '<div class="card"><h2>Historique du chantier</h2>' + blocCommentaires(commentaires) + '</div>';
   }
 
@@ -1049,6 +1845,56 @@
   };
   const LETTRES = ['L', 'M', 'M', 'J', 'V', 'S', 'D'];
 
+  function joursOuvresListe() {
+    const t = (S.data.reglages || {}).joursOuvres;
+    return String(t === undefined || t === '' ? '1,2,3,4' : t).split(',').map((x) => Number(x.trim())).filter((n) => n >= 0 && n <= 6);
+  }
+
+  /** Réglages > Horaires d'accès : qui peut ouvrir l'appli, et quand */
+  function blocHoraires() {
+    const r = S.data.reglages || {};
+    const actif = r.accesHorairesActif === 'oui';
+    const gens = (S.data.users || []).filter((u) => u.role !== 'admin' && u.actif !== 'non');
+    const jours = [[1, 'Lundi'], [2, 'Mardi'], [3, 'Mercredi'], [4, 'Jeudi'], [5, 'Vendredi'], [6, 'Samedi'], [0, 'Dimanche']];
+    const hm = (m) => String(Math.floor(m / 60)).padStart(2, '0') + ':' + String(m % 60).padStart(2, '0');
+    const bloc = (u) => {
+      const h = u.horairesLus || {};
+      const limite = u.limiter !== 'non';
+      const lignes = jours.map((j) => {
+        const p = h[j[0]];
+        return '<tr data-jour="' + j[0] + '"><td><label class="check"><input type="checkbox" name="on"' + (p ? ' checked' : '') + '> ' + j[1] + '</label></td>' +
+          '<td><input type="time" name="deb" value="' + (p ? hm(p[0]) : '08:00') + '"></td>' +
+          '<td><input type="time" name="fin" value="' + (p ? hm(p[1]) : '17:00') + '"></td></tr>';
+      }).join('');
+      const etat = !actif || !limite ? '' : (u.accesMaintenant === 'oui'
+        ? '<span class="pill green">Ouvert en ce moment</span>' : '<span class="pill">Fermé en ce moment</span>');
+      return '<div data-horaires-user="' + esc(u.email) + '" style="border-top:1px solid var(--line);padding:12px 0">' +
+        '<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between">' +
+        '<strong>' + esc(u.nom || u.email) + '</strong> <span class="muted small">Technicien</span> ' + etat + '</div>' +
+        '<label class="check" style="margin:8px 0"><input type="checkbox" name="limiter"' + (limite ? ' checked' : '') + '> Limiter l\'accès de cette personne à ses horaires</label>' +
+        '<div style="overflow-x:auto"><table class="users"><thead><tr><th>Jour travaillé</th><th>De</th><th>À</th></tr></thead><tbody>' + lignes + '</tbody></table></div>' +
+        '<div class="actions" style="margin-top:8px">' +
+        '<button type="button" class="btn" data-act="deroger" data-email="' + esc(u.email) + '" data-ouvrir="' + (u.deroge ? 'non' : 'oui') + '">' +
+        (u.deroge ? 'Rétablir les horaires' : 'Ouvrir l\'accès aujourd\'hui') + '</button>' +
+        '<button type="button" class="btn ghost" data-act="copyHoraires" data-email="' + esc(u.email) + '">Copier ces horaires aux autres</button></div>' +
+        (u.deroge ? '<p class="muted small" style="margin:6px 0 0">Accès ouvert pour toute la journée. Il se referme tout seul à minuit.</p>' : '') +
+        '</div>';
+    };
+    return '<div class="card" id="f-horaires"><h2>Horaires d\'accès</h2>' +
+      '<p class="muted small" style="margin-top:0">Quand c\'est activé, les techniciens n\'ouvrent l\'appli que pendant leurs horaires. ' +
+      'Elle reste fermée les jours fériés et les jours non travaillés de l\'entreprise (réglage « Jours non travaillés »). ' +
+      'Les administrateurs ne sont jamais limités.</p>' +
+      '<div class="row2"><label class="field"><span>Limiter l\'accès aux horaires</span><select name="acces-actif"><option value="non"' + (actif ? '' : ' selected') + '>Désactivé : accès à toute heure</option>' +
+      '<option value="oui"' + (actif ? ' selected' : '') + '>Activé</option></select></label>' +
+      '<label class="field"><span>Marge avant et après (minutes)</span><input type="number" name="acces-marge" min="0" max="180" step="5" value="' + esc(r.accesMarge || '30') + '">' +
+      '<small>Pour pouvoir consulter la veille au soir ou un peu avant la prise de poste.</small></label></div>' +
+      '<label class="field"><span>Notifications sur téléphone hors horaires</span><select name="acces-notifs"><option value="oui"' + (r.accesCoupeNotifs !== 'non' ? ' selected' : '') + '>Coupées : rien n\'est envoyé tant que l\'appli est fermée</option>' +
+      '<option value="non"' + (r.accesCoupeNotifs === 'non' ? ' selected' : '') + '>Activées : elles arrivent à toute heure</option></select>' +
+      '<small>Une notification coupée n\'est pas renvoyée plus tard. Les mails, eux, partent normalement.</small></label>' +
+      (gens.length ? gens.map(bloc).join('') : '<p class="muted">Aucun technicien actif : ajoutez-les dans « Utilisateurs » plus bas.</p>') +
+      '<div class="actions" style="margin-top:12px"><button class="btn primary" data-act="saveHoraires">Enregistrer les horaires</button></div></div>';
+  }
+
   function vueReglages() {
     const r = S.data.reglages;
     const opt = (v, cur, label) => '<option value="' + v + '"' + (String(cur) === String(v) ? ' selected' : '') + '>' + label + '</option>';
@@ -1058,8 +1904,8 @@
       const jours = String(m.jours || '').split(',');
       const k = m.cle;
       const avecDelai = !!LIB_DELAI[k];
-      const avecRythme = ['nouvelle_commande', 'livraison', 'recap', 'reception_nc', 'pv_reserves', 'planning_tech', 'arc_nc'].indexOf(k) < 0;
-      const avecHoraire = ['nouvelle_commande', 'reception_nc', 'pv_reserves', 'planning_tech', 'arc_nc'].indexOf(k) < 0;
+      const avecRythme = ['nouvelle_commande', 'livraison', 'recap', 'reception_nc', 'pv_reserves', 'planning_tech', 'arc_nc', 'presence', 'conge_demande', 'conge_reponse'].indexOf(k) < 0;
+      const avecHoraire = ['nouvelle_commande', 'reception_nc', 'pv_reserves', 'planning_tech', 'arc_nc', 'conge_demande', 'conge_reponse'].indexOf(k) < 0;
       const avecCopie = ['pv_reserves', 'reception_nc', 'a_facturer', 'facture_inter'].indexOf(k) >= 0;
       const resume = m.active === 'oui'
         ? (avecHoraire ? jours.filter(Boolean).map((j) => LETTRES[Number(j) - 1]).join(' ') + ' à ' + m.heure + ' h' : 'immédiat')
@@ -1095,11 +1941,27 @@
       '<div class="row3"><label class="field"><span>Lecture automatique de l\'agenda</span><select name="agendaActif">' + opt('oui', r.agendaActif, 'Oui, toutes les heures') + opt('non', r.agendaActif, 'Non') + '</select></label>' +
       '<label class="field"><span>Regarder en arrière (jours)</span><input type="number" min="1" name="joursAgendaPasse" value="' + esc(r.joursAgendaPasse) + '"></label>' +
       '<label class="field"><span>Regarder en avant (jours)</span><input type="number" min="1" name="joursAgendaFutur" value="' + esc(r.joursAgendaFutur) + '"></label></div>' +
-      '<div class="field"><span>Horaires des interventions (écrites dans l\'agenda)</span><div class="row2">' +
+      '<div class="field"><span>Jours travaillés par l\'entreprise</span><div class="choices" id="jours-ouvres" style="flex-wrap:wrap;gap:6px 14px">' +
+      [[1, 'Lundi'], [2, 'Mardi'], [3, 'Mercredi'], [4, 'Jeudi'], [5, 'Vendredi'], [6, 'Samedi'], [0, 'Dimanche']].map((j) =>
+        '<label><input type="checkbox" name="jourOuvre" value="' + j[0] + '"' + (joursOuvresListe().indexOf(j[0]) >= 0 ? ' checked' : '') + '><span>' + j[1] + '</span></label>').join('') +
+      '</div><small>Les autres jours, ainsi que les jours fériés, ferment l\'appli aux techniciens (si les horaires d\'accès sont activés).</small></div>' +
+      '<div class="field"><span>Heures d\'ouverture de l\'entreprise (aussi utilisées pour les interventions écrites dans l\'agenda)</span><div class="row2">' +
       '<label class="field"><span class="small muted" style="font-weight:400">Matin</span><div class="actions"><input type="time" name="matinDebut" value="' + esc(r.matinDebut || '08:00') + '"> à <input type="time" name="matinFin" value="' + esc(r.matinFin || '12:00') + '"></div></label>' +
       '<label class="field"><span class="small muted" style="font-weight:400">Après-midi</span><div class="actions"><input type="time" name="apremDebut" value="' + esc(r.apremDebut || '13:30') + '"> à <input type="time" name="apremFin" value="' + esc(r.apremFin || '17:30') + '"></div></label>' +
       '</div><small>Une journée va du début du matin à la fin de l\'après-midi.</small></div>' +
+      '<label class="field"><span>Jours non travaillés</span><input type="text" name="joursNonTravailles" value="' + esc(r.joursNonTravailles || '') + '" placeholder="Ex. : 2026-12-24/2027-01-02, 2027-05-07">' +
+      '<small>En plus des jours fériés (comptés automatiquement). Dates au format AAAA-MM-JJ, ou périodes AAAA-MM-JJ/AAAA-MM-JJ, séparées par une virgule.</small></label>' +
       '<label class="field"><span>Identifiant de l\'agenda</span><input type="text" name="agendaId" value="' + esc(r.agendaId) + '" placeholder="Vide = agenda principal du compte contact"></label>' +
+      '<h2 style="margin-top:8px">Trajets</h2>' +
+      '<div class="row2"><label class="field"><span>Nom du point de départ</span><input type="text" name="departNom" value="' + esc(r.departNom || '') + '" placeholder="Ex. : Dépôt Kalisud"><small>Affiché dans l\'appli et sur les PDF.</small></label>' +
+      '<label class="field"><span>Adresse du point de départ</span><input type="text" name="departAdresse" value="' + esc(r.departAdresse || '') + '" placeholder="N°, rue, code postal, commune">' +
+      '<small>' + (r.departLat ? 'Position actuelle : ' + esc(r.departLat) + ', ' + esc(r.departLng) + ' (retrouvée à partir de l\'adresse).' : 'La position est retrouvée à partir de l\'adresse à l\'enregistrement.') + '</small></label></div>' +
+      '<label class="field"><span>Zones de trajet</span><input type="text" name="zones" value="' + esc(r.zones || '1A:5,1B:10,2:20,3:30,4:40,5:50') + '">' +
+      '<small>Sous la forme nom:km maximum, séparés par des virgules (distance à vol d\'oiseau depuis le point de départ). Exemple : 1A:5,1B:10,2:20. Au-delà de la dernière : grand déplacement.</small></label>' +
+      '<h2 style="margin-top:8px">Congés et absences</h2>' +
+      '<label class="field"><span>Motifs d\'absence</span><input type="text" name="motifsAbsence" value="' + esc(r.motifsAbsence || '') + '"><small>Séparés par une virgule.</small></label>' +
+      '<label class="field"><span>Phrase de rappel</span><input type="text" name="phraseConges" value="' + esc(r.phraseConges || '') + '"><small>Affichée aux techniciens quand ils font une demande, et ajoutée au mail de réponse.</small></label>' +
+      '<label class="field"><span>Absences validées dans l\'agenda</span><select name="congesAgenda">' + opt('oui', r.congesAgenda || 'oui', 'Oui, en événement « journée entière »') + opt('non', r.congesAgenda || 'oui', 'Non') + '</select></label>' +
       '<h2 style="margin-top:8px">Mode test</h2>' +
       '<div class="row2"><label class="field"><span>Mode test</span><select name="modeTest">' + opt('oui', r.modeTest, 'Activé') + opt('non', r.modeTest, 'Désactivé (utilisation réelle)') + '</select>' +
       '<small>En mode test, tous les mails vont à l\'adresse de test et l\'agenda n\'est pas lu automatiquement.</small></label>' +
@@ -1112,8 +1974,9 @@
         .map((x) => '<code>{' + x + '}</code>').join(' ') + '. Un bouton « Ouvrir le dossier » est ajouté en bas de chaque mail.</div>' +
       mails + '<button class="btn primary" data-act="saveMails" style="margin-top:6px">Enregistrer les mails</button></div>' +
 
+      blocHoraires() +
       '<div class="card"><h2>Utilisateurs</h2><p class="muted small" style="margin-top:0">Seules ces adresses Google peuvent se connecter. Elles ont aussi accès aux PDF et photos dans Google Drive. « Téléphone » demande que la personne ait activé les notifications dans « Mon téléphone » ; sinon, elle reçoit le mail.</p>' +
-      '<div style="overflow-x:auto"><table class="users"><thead><tr><th>Adresse Gmail</th><th>Nom</th><th>Rôle</th><th>Reçoit les rappels par</th><th>Actif</th><th></th></tr></thead><tbody id="users-body">' + users + '</tbody></table></div>' +
+      '<div style="overflow-x:auto"><table class="users"><thead><tr><th>Adresse Gmail</th><th>Nom</th><th>Rôle</th><th>Reçoit les rappels par</th><th title="Pour un administrateur qui travaille aussi sur les chantiers : il déclare ses heures dans « Ma journée »">Aussi sur les chantiers</th><th>Actif</th><th></th></tr></thead><tbody id="users-body">' + users + '</tbody></table></div>' +
       '<div class="actions" style="margin-top:12px"><button class="btn" data-act="addUser">+ Ajouter une personne</button><button class="btn primary" data-act="saveUsers">Enregistrer les utilisateurs</button></div></div>' +
 
       '<div class="card"><h2>Données de démonstration</h2><p class="muted small" style="margin-top:0">Neuf dossiers fictifs à toutes les étapes, pour essayer l\'appli. Ils sont marqués « démo » et se suppriment d\'un clic sans toucher aux vrais dossiers.</p>' +
@@ -1126,10 +1989,263 @@
       '<td><select name="role"><option value="admin"' + (u.role === 'admin' ? ' selected' : '') + '>Administration</option><option value="technicien"' + (u.role === 'technicien' ? ' selected' : '') + '>Technicien</option></select></td>' +
       '<td><select name="canal">' + [['mail', 'Mail'], ['tel', 'Téléphone'], ['both', 'Les deux']].map((c) =>
         '<option value="' + c[0] + '"' + ((u.canal || 'mail') === c[0] ? ' selected' : '') + '>' + c[1] + '</option>').join('') + '</select></td>' +
+      '<td><input type="checkbox" name="chantiers"' + (u.chantiers === 'oui' ? ' checked' : '') + ' aria-label="Travaille aussi sur les chantiers" title="Pour un administrateur : il déclare ses heures dans « Ma journée »"></td>' +
       '<td><input type="checkbox" name="actif"' + (u.actif !== 'non' ? ' checked' : '') + ' aria-label="Actif"></td>' +
       '<td><button class="btn ghost" data-act="delUser" aria-label="Retirer">✕</button></td></tr>';
   }
 
+  /* ================================================================
+   * SAV : demandes après chantier (voix ou clavier, photos, heures, matériel)
+   * (repris de l'appli CSD)
+   * ================================================================ */
+  const SAV_STATUT = { a_traiter: 'À traiter', planifie: 'Planifié', fait: 'Fait', refuse: 'Refusé / hors garantie' };
+  const SAV_URGENCE = { bloquant: 'Urgent', genant: 'Gênant', cosmetique: 'Détail' };
+  const SAV_COULEUR = { a_traiter: 'red', planifie: 'amber', fait: 'green', refuse: 'grey' };
+  /** Lignes « libellé : valeur » d'une fiche (les valeurs vides ne s'affichent pas ; les valeurs sont déjà protégées par l'appelant) */
+  const kvSav = (lignes) => {
+    const vues = lignes.filter((l) => l[1] !== '' && l[1] != null);
+    return vues.length ? '<dl class="sav-kv">' + vues.map((l) => '<div><dt>' + l[0] + '</dt><dd>' + l[1] + '</dd></div>').join('') + '</dl>' : '<p class="muted small" style="margin:0">Rien à afficher pour le moment.</p>';
+  };
+  async function copierLien(url, message) {
+    try { await navigator.clipboard.writeText(url); toast(message); }
+    catch (e) { window.prompt('Copiez ce lien :', url); }
+  }
+  const nbSav = (x) => String(Math.round(x * 10) / 10).replace('.', ',');
+  const boutonSav = () => (S.data && modActif('sav') ? '<button class="btn primary" data-act="savNouveau">🎙️ Signaler un SAV</button>' : '');
+  const savChantier = (id) => (S.data.savChantiers || []).find((c) => c.id === id);
+  const savTitre = (s) => { const c = s.dossierId && savChantier(s.dossierId); return c ? c.nom : (s.clientNom || 'Sans nom'); };
+  const savLignes = (id, genre) => (S.data.savLignes || []).filter((l) => l.savId === id && (!genre || l.genre === genre));
+  const savHeures = (id) => savLignes(id, 'temps').reduce((t, l) => t + (Number(l.heures) || 0), 0);
+  const savMontant = (id) => savLignes(id, 'materiel').reduce((t, l) => t + (Number(l.montant) || 0), 0);
+  const euros = (x) => (Math.round(x * 100) / 100).toLocaleString('fr-FR', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + ' €';
+  const savDocsDe = (id) => (S.data.savDocs || []).filter((x) => x.element === id);
+  const pillSav = (s) => '<span class="pill ' + SAV_COULEUR[s.statut] + '">' + esc(SAV_STATUT[s.statut] || s.statut) + '</span>' +
+    (s.urgence === 'bloquant' ? ' <span class="pill red">Urgent</span>' : s.urgence === 'cosmetique' ? ' <span class="pill grey">Détail</span>' : '') +
+    (s.facturation === 'a_facturer' ? ' <span class="pill amber">À facturer</span>' : s.facturation === 'facture' ? ' <span class="pill green">Facturé</span>' : '');
+
+  function vueSav() {
+    const liste = (S.data.sav || []).slice();
+    const filtre = S.savFiltre || 'a_traiter';
+    const correspond = (s, k) => (k === 'a_facturer' ? s.facturation === 'a_facturer' : s.statut === k);
+    const cnt = (st) => liste.filter((s) => correspond(s, st)).length;
+    const vus = liste.filter((s) => filtre === 'tous' || correspond(s, filtre))
+      .sort((a, b) => ((a.urgence === 'bloquant' ? 0 : 1) - (b.urgence === 'bloquant' ? 0 : 1)) || (a.creeLe < b.creeLe ? 1 : -1));
+    const onglet = (k, lib) => '<button type="button" class="btn small' + (filtre === k ? ' primary' : '') + '" data-act="savFiltre" data-f="' + k + '">' + lib + (k === 'tous' ? '' : ' (' + cnt(k) + ')') + '</button>';
+    const carte = (s) => '<a class="card sav-item" href="#/sav/' + s.id + '">' +
+      '<div class="sav-tete"><strong>' + esc(savTitre(s)) + '</strong><span>' + pillSav(s) + '</span></div>' +
+      '<p class="sav-texte">' + esc(String(s.description || '').slice(0, 220)) + (String(s.description || '').length > 220 ? '…' : '') + '</p>' +
+      '<div class="muted small">' + fr(String(s.creeLe).slice(0, 10)) + ' · ' + esc(s.creePar || '') + (s.source === 'client' ? ' · <strong>signalé par le client</strong>' : '') +
+      (savHeures(s.id) ? ' · ' + nbSav(savHeures(s.id)) + ' h' : '') + (savDocsDe(s.id).length ? ' · ' + savDocsDe(s.id).length + ' fichier(s)' : '') + '</div></a>';
+
+    // Ce que coûte le SAV : heures et matériel, chantier par chantier
+    const par = {};
+    liste.forEach((s) => {
+      const k = savTitre(s);
+      par[k] = par[k] || { n: 0, h: 0, m: 0 };
+      par[k].n += 1; par[k].h += savHeures(s.id); par[k].m += savMontant(s.id);
+    });
+    const lignes = Object.keys(par).sort((a, b) => par[b].n - par[a].n || par[b].h - par[a].h).slice(0, 8);
+    const totH = liste.reduce((t, s) => t + savHeures(s.id), 0);
+    const totM = liste.reduce((t, s) => t + savMontant(s.id), 0);
+    const synthese = liste.length ? '<div class="card"><h2>Ce que coûte le SAV</h2>' +
+      '<div class="sav-chiffres"><div><strong>' + liste.length + '</strong><span>demande(s)</span></div><div><strong>' + nbSav(totH) + ' h</strong><span>passées</span></div>' +
+      (estAdmin() ? '<div><strong>' + euros(totM) + '</strong><span>de matériel (montants saisis)</span></div>' : '') + '</div>' +
+      '<div style="overflow-x:auto"><table class="users"><thead><tr><th>Chantier ou client</th><th>SAV</th><th>Heures</th>' + (estAdmin() ? '<th>Matériel</th>' : '') + '</tr></thead><tbody>' +
+      lignes.map((k) => '<tr><td>' + esc(k) + '</td><td>' + par[k].n + '</td><td>' + nbSav(par[k].h) + ' h</td>' + (estAdmin() ? '<td>' + euros(par[k].m) + '</td>' : '') + '</tr>').join('') +
+      '</tbody></table></div></div>' : '';
+    const lienClient = estAdmin() ? '<div class="card"><h2>Le client signale lui-même</h2>' +
+      '<p class="muted small" style="margin-top:0">Chaque chantier a son propre lien (bouton « Lien SAV pour le client » dans la fiche du chantier) : la demande arrive déjà rattachée au bon chantier. ' +
+      'Ce lien unique sert aux autres cas : le client indique alors son nom et l\'adresse.</p>' +
+      '<div class="actions"><button class="btn" data-act="savLienUnique">Copier le lien unique</button></div></div>' : '';
+    return '<div class="page-head"><div><h1>SAV</h1><p>Demandes après chantier : à traiter, planifiées, faites.</p></div><div class="actions">' + boutonSav() + '</div></div>' +
+      '<div class="actions" style="margin-bottom:14px">' + onglet('a_traiter', 'À traiter') + onglet('planifie', 'Planifiés') + onglet('fait', 'Faits') + (estAdmin() ? onglet('a_facturer', 'À facturer') : '') + onglet('refuse', 'Refusés') + onglet('tous', 'Tous') + '</div>' +
+      (vus.length ? '<div class="stack">' + vus.map(carte).join('') + '</div>' : '<div class="empty">Aucune demande ici.</div>') +
+      '<div style="height:16px"></div>' + synthese + lienClient;
+  }
+
+  function vueSavFiche(id) {
+    const s = (S.data.sav || []).find((x) => x.id === id);
+    if (!s) return '<a class="back" href="#/sav">← SAV</a><div class="empty">Cette demande n\'existe plus.</div>';
+    const admin = estAdmin();
+    const docs = savDocsDe(id);
+    const estImg = (x) => /^image\//.test(x.mime || '');
+    const bloc = docs.length ? '<div class="docs">' + docs.map((x) => '<div class="doc">' +
+      (/^audio\//.test(x.mime || '') ? '<a href="' + lienDrive(x.fichier) + '" target="_blank" rel="noopener"><span class="doc-ico">🎧</span><span class="doc-nom">Message vocal</span></a>'
+        : '<a href="' + lienDrive(x.fichier) + '" target="_blank" rel="noopener">' + (estImg(x) ? '<img src="https://drive.google.com/thumbnail?id=' + esc(x.fichier) + '&sz=w320" alt="" loading="lazy">' : '<span class="doc-ico">' + esc(typeDoc(x)) + '</span>') + '<span class="doc-nom">' + esc(x.nom || 'Fichier') + '</span></a>') +
+      (admin ? '<span class="doc-liens"><button class="link danger" data-act="supprDoc" data-id="' + x.id + '">retirer</button></span>' : '') + '</div>').join('') + '</div>' : '<p class="muted small" style="margin-top:0">Aucune photo ni vocal.</p>';
+    const moiEmail = S.data.user.email;
+    const temps = savLignes(id, 'temps').sort((a, b) => (a.date < b.date ? 1 : -1));
+    const mat = savLignes(id, 'materiel');
+    const retirer = (l) => (admin || l.email === moiEmail ? '<button class="link danger" data-act="savLigneSuppr" data-id="' + l.id + '">retirer</button>' : '');
+    const lienDos = s.dossierId && admin && parId(s.dossierId) ? ' · <a href="#/dossier/' + s.dossierId + '">voir le chantier</a>' : '';
+    const statutBtn = (st, lib, cls) => s.statut !== st ? '<button class="btn small ' + (cls || '') + '" data-act="savStatut" data-id="' + s.id + '" data-statut="' + st + '">' + lib + '</button>' : '';
+    const respNom = s.responsable ? nomUser(s.responsable) : '';
+    return '<a class="back" href="#/sav">← SAV</a>' +
+      '<div class="page-head"><div><h1>' + esc(savTitre(s)) + '</h1><p>' + pillSav(s) + lienDos + '</p></div>' +
+      '<div class="actions">' + statutBtn('planifie', 'Planifié') + statutBtn('fait', 'Marquer fait', 'green') + statutBtn('a_traiter', 'Rouvrir') +
+      (admin ? statutBtn('refuse', 'Refuser') +
+        (s.facturation === 'a_facturer' ? '<button class="btn small green" data-act="savFact" data-id="' + s.id + '" data-v="facture">Marquer facturé</button>'
+          : s.facturation === 'facture' ? '' : '<button class="btn small" data-act="savFact" data-id="' + s.id + '" data-v="a_facturer">À facturer</button>') +
+        '<button class="btn small" data-act="savModifier" data-id="' + s.id + '">Modifier</button>' : '') + '</div></div>' +
+      '<div class="grid two"><div>' +
+      '<div class="card"><h2>Demande</h2><p style="white-space:pre-line;margin-top:0">' + esc(s.description) + '</p>' +
+      kvSav([
+        ['Enregistrée', fr(String(s.creeLe).slice(0, 10)) + ' par ' + esc(s.creePar || '') + (s.source === 'client' ? ' (formulaire client)' : '')],
+        ['Urgence', esc(SAV_URGENCE[s.urgence] || '')],
+        ['Client', esc(s.clientNom || '')],
+        ['Téléphone', s.clientTel ? '<a href="tel:' + esc(s.clientTel) + '">' + esc(s.clientTel) + '</a>' : ''],
+        ['Mail', s.clientEmail ? '<a href="mailto:' + esc(s.clientEmail) + '">' + esc(s.clientEmail) + '</a>' : ''],
+        ['Adresse', s.clientAdresse ? '<a href="https://www.google.com/maps/search/?api=1&query=' + encodeURIComponent(s.clientAdresse) + '" target="_blank" rel="noopener">' + esc(s.clientAdresse) + '</a>' : '']
+      ]) + '</div>' +
+      '<div class="card"><h2>Photos et vocaux</h2>' + bloc +
+      '<div class="actions" style="margin-top:12px"><label class="btn small">📷 Prendre une photo<input type="file" accept="image/*" capture="environment" hidden data-savfichier data-id="' + s.id + '"></label>' +
+      '<label class="btn small">🖼️ Galerie<input type="file" accept="image/*,audio/*" hidden multiple data-savfichier data-id="' + s.id + '"></label></div></div>' +
+      '</div><div>' +
+      '<div class="card"><h2>Suivi</h2>' + kvSav([
+        ['Statut', esc(SAV_STATUT[s.statut])],
+        ['Garantie', s.garantie === 'oui' ? 'Sous garantie' : s.garantie === 'non' ? 'Facturable' : 'À voir'],
+        ['Responsable', esc(respNom)],
+        ['Intervention prévue', s.datePrevue ? fr(s.datePrevue, true) : ''],
+        ['Fait le', s.dateFait ? fr(s.dateFait) : ''],
+        ['Facturation', s.facturation === 'a_facturer' ? 'À facturer' : s.facturation === 'facture' ? 'Facturé' : ''],
+        ['Note', esc(s.noteFin || '')]
+      ]) + '</div>' +
+      '<div class="card"><h2>Heures passées <span class="pill grey">' + nbSav(savHeures(id)) + ' h</span></h2>' +
+      (temps.length ? '<ul class="mini-list">' + temps.map((l) => '<li><span>' + fr(l.date) + ' · ' + esc(l.qui || '') + (l.libelle ? '<br><span class="muted small">' + esc(l.libelle) + '</span>' : '') + '</span><span class="actions" style="justify-content:flex-end"><strong>' + nbSav(Number(l.heures)) + ' h</strong>' + retirer(l) + '</span></li>').join('') + '</ul>' : '<p class="muted small" style="margin-top:0">Aucune heure saisie.</p>') +
+      '<div class="actions" style="margin-top:10px"><button class="btn small" data-act="savHeures" data-id="' + s.id + '">+ Heures</button></div></div>' +
+      '<div class="card"><h2>Matériel utilisé' + (admin ? ' <span class="pill grey">' + euros(savMontant(id)) + '</span>' : '') + '</h2>' +
+      (mat.length ? '<ul class="mini-list">' + mat.map((l) => '<li><span>' + esc(l.libelle) + ' <span class="muted small">× ' + esc(l.quantite || '1') + ' · ' + esc(l.qui || '') + '</span></span><span class="actions" style="justify-content:flex-end">' + (admin && l.montant !== '' ? '<strong>' + euros(Number(l.montant)) + '</strong>' : '') + retirer(l) + '</span></li>').join('') + '</ul>' : '<p class="muted small" style="margin-top:0">Aucun matériel noté.</p>') +
+      '<div class="actions" style="margin-top:10px"><button class="btn small" data-act="savMateriel" data-id="' + s.id + '">+ Matériel</button></div></div>' +
+      (admin ? '<div class="actions" style="margin-top:16px"><button class="btn ghost danger" data-act="savSuppr" data-id="' + s.id + '">Supprimer cette demande</button></div>' : '') +
+      '</div></div>';
+  }
+
+  /** Fenêtre « Signaler un SAV » : chantier, description dictée ou écrite, vocal, photos */
+  function formSav(dossierIdInit) {
+    const chantiers = (S.data.savChantiers || []).slice();
+    const option = (c) => '<option value="' + esc(c.id) + '"' + (c.id === dossierIdInit ? ' selected' : '') + '>' + esc(c.nom + (c.client && c.client !== c.nom ? ' – ' + c.client : '') + (c.lieu ? ' · ' + c.lieu : '')) + '</option>';
+    fenetre({
+      titre: 'Signaler un SAV', sousTitre: 'Parlez ou écrivez : les administrateurs sont prévenus tout de suite.',
+      corps: '<div class="sav-voix"><button type="button" class="btn primary" data-savparler>🎙️ Parler</button>' +
+        '<button type="button" class="btn" data-savvocal>⏺ Enregistrer un vocal</button><span class="muted small" data-savetat></span></div>' +
+        champ('Le problème *', '<textarea name="description" rows="5" placeholder="Ex. : la porte de la cuisine frotte en bas, le client demande un passage."></textarea>',
+          '« Parler » écrit ce que vous dites (relisez et corrigez). « Enregistrer un vocal » joint votre voix telle quelle.') +
+        champ('Chantier concerné *', '<input type="search" data-savq placeholder="Chercher : client, chantier, commune…" autocomplete="off">' +
+          '<select name="dossierId" size="5" data-savliste><option value="">— Chantier pas dans la liste —</option>' + chantiers.map(option).join('') + '</select>') +
+        '<div data-savlibre hidden>' + champ('Nom du client *', input('clientNom', '')) + champ('Téléphone', input('clientTel', '', 'tel')) + champ('Adresse', input('clientAdresse', '') + '<div class="actions" style="margin-top:6px"><button type="button" class="btn small" data-geo-adresse>Je suis sur place : enregistrer ma position</button></div>') + '</div>' +
+        '<div class="field"><span>Urgence</span><div class="choices" role="radiogroup">' +
+        '<label><input type="radio" name="urgence" value="bloquant"><span>Urgent</span></label>' +
+        '<label><input type="radio" name="urgence" value="genant" checked><span>Gênant</span></label>' +
+        '<label><input type="radio" name="urgence" value="cosmetique"><span>Détail</span></label></div></div>' +
+        champ('Photos (facultatif)', '<input type="file" name="savPhotos" accept="image/*" multiple>'),
+      bouton: 'Envoyer le SAV',
+      apres: (form) => {
+        const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+        const ta = form.querySelector('textarea[name=description]');
+        const etat = form.querySelector('[data-savetat]');
+        const btnP = form.querySelector('[data-savparler]');
+        const btnV = form.querySelector('[data-savvocal]');
+        const sel = form.querySelector('[data-savliste]');
+        const libre = form.querySelector('[data-savlibre]');
+        const geo = form.querySelector('[data-geo-adresse]');
+        geo.onclick = async () => {
+          geo.disabled = true;
+          try {
+            const p = await maPosition();
+            const r = await api('adresseGps', { lat: p.lat, lng: p.lng });
+            form.querySelector('[name=clientAdresse]').value = r.adresse || (p.lat + ', ' + p.lng);
+            toast(r.adresse ? 'Adresse trouvée' : 'Adresse introuvable : position GPS inscrite');
+          } catch (e) { toast(e.message || 'Position introuvable'); }
+          geo.disabled = false;
+        };
+        let rec = null, mr = null, flux = null, morceaux = [], vocal = null;
+        form._vocal = () => vocal;
+        const arreter = () => {
+          if (rec) { const r = rec; rec = null; try { r.stop(); } catch (e) { /* déjà arrêtée */ } }
+          if (mr && mr.state === 'recording') mr.stop();
+          btnP.textContent = '🎙️ Parler';
+        };
+        $('#modal').addEventListener('close', arreter, { once: true });
+        btnP.onclick = () => {
+          if (rec) { arreter(); return; }
+          if (!SR) { etat.textContent = 'La dictée n\'est pas disponible ici : touchez le micro du clavier.'; ta.focus(); return; }
+          if (mr && mr.state === 'recording') mr.stop();
+          const base = ta.value.trim() ? ta.value.trim() + ' ' : '';
+          rec = new SR();
+          rec.lang = 'fr-FR'; rec.interimResults = true; rec.continuous = true;
+          rec.onresult = (e) => { ta.value = base + Array.from(e.results).map((r) => r[0].transcript).join(' '); };
+          rec.onerror = (e) => { etat.textContent = e.error === 'not-allowed' ? 'Micro refusé : autorisez-le dans le navigateur.' : 'La dictée s\'est arrêtée.'; rec = null; btnP.textContent = '🎙️ Parler'; };
+          rec.onend = () => { if (rec) { rec = null; btnP.textContent = '🎙️ Parler'; etat.textContent = 'Relisez et corrigez si besoin.'; } };
+          rec.start();
+          btnP.textContent = '⏹ Arrêter'; etat.textContent = 'Je vous écoute…';
+        };
+        btnV.onclick = async () => {
+          if (mr && mr.state === 'recording') { mr.stop(); return; }
+          arreter();
+          if (!navigator.mediaDevices || !window.MediaRecorder) { etat.textContent = 'L\'enregistrement vocal n\'est pas disponible sur ce navigateur.'; return; }
+          try {
+            flux = await navigator.mediaDevices.getUserMedia({ audio: true });
+            morceaux = []; vocal = null;
+            mr = new MediaRecorder(flux);
+            mr.ondataavailable = (e) => { if (e.data && e.data.size) morceaux.push(e.data); };
+            mr.onstop = () => {
+              flux.getTracks().forEach((t) => t.stop());
+              vocal = new Blob(morceaux, { type: mr.mimeType || 'audio/webm' });
+              btnV.textContent = '⏺ Refaire le vocal';
+              etat.textContent = 'Vocal enregistré, il sera joint à la demande.';
+            };
+            mr.start();
+            btnV.textContent = '⏹ Arrêter le vocal'; etat.textContent = 'Enregistrement en cours…';
+          } catch (e) { etat.textContent = 'Micro refusé ou indisponible.'; }
+        };
+        // Choix du chantier : filtre à la frappe, et champs « client » si le chantier n'est pas dans la liste
+        const q = form.querySelector('[data-savq]');
+        const majLibre = () => { libre.hidden = !!sel.value; };
+        q.oninput = () => {
+          const mots = sansAccent(q.value).split(/\s+/).filter(Boolean);
+          const vus = chantiers.filter((c) => { const t = sansAccent([c.nom, c.client, c.lieu].join(' ')); return mots.every((m) => t.indexOf(m) >= 0); });
+          sel.innerHTML = '<option value="">— Chantier pas dans la liste —</option>' + vus.slice(0, 80).map(option).join('');
+          majLibre();
+        };
+        q.onkeydown = (e) => { if (e.key === 'Enter') e.preventDefault(); };
+        sel.onchange = majLibre;
+        majLibre();
+      },
+      valider: async (v, form) => {
+        const vocal = form._vocal && form._vocal();
+        if (!v.description && !vocal) throw new Error('Décrivez le problème : à la voix ou au clavier.');
+        const sansChantier = !v.dossierId;
+        if (sansChantier && !v.clientNom) throw new Error('Choisissez le chantier, ou indiquez le nom du client.');
+        const r = await agir('savCreer', {
+          dossierId: v.dossierId || '', description: v.description || '(Message vocal)', urgence: v.urgence || 'genant',
+          clientNom: sansChantier ? v.clientNom : '', clientTel: sansChantier ? (v.clientTel || '') : '', clientAdresse: sansChantier ? (v.clientAdresse || '') : ''
+        });
+        const id = r && r.resultat && r.resultat.savId;
+        try {
+          if (vocal) {
+            const ext = /mp4|aac/.test(vocal.type) ? '.m4a' : /ogg/.test(vocal.type) ? '.ogg' : '.webm';
+            await televerser(new File([vocal], 'Message vocal' + ext, { type: vocal.type }), 'sav', v.dossierId || '', '', null, { savId: id });
+          }
+          const photos = Array.from(form.querySelector('input[name=savPhotos]').files || []);
+          for (let i = 0; i < photos.length; i++) await televerser(photos[i], 'sav', v.dossierId || '', '', null, { savId: id });
+        } catch (e) { toast('La demande est enregistrée, mais un fichier n\'a pas pu être envoyé : ' + e.message, true); }
+        toast('SAV enregistré : les administrateurs sont prévenus');
+        if (id) location.hash = '#/sav/' + id;
+      }
+    });
+  }
+
+
+  /** Bloc SAV de la fiche d'un dossier (après la validation du devis) */
+  function blocSavDossier(d) {
+    if (!modActif('sav') || !d.dateValidation) return '';
+    const liste = (S.data.sav || []).filter((x) => x.dossierId === d.id).sort((a, b) => (a.creeLe < b.creeLe ? 1 : -1));
+    return '<div class="card"><h2>SAV</h2>' +
+      (liste.length ? '<ul class="mini-list">' + liste.map((x) => '<li><a href="#/sav/' + x.id + '">' + esc(String(x.description || '').slice(0, 80)) + '</a><span>' + pillSav(x) + '</span></li>').join('') + '</ul>'
+        : '<p class="muted small" style="margin-top:0">Aucune demande de SAV sur ce chantier.</p>') +
+      '<div class="actions" style="margin-top:10px"><button class="btn" data-act="savNouveau" data-id="' + d.id + '">🎙️ Signaler un SAV</button>' +
+      (estAdmin() ? '<button class="btn ghost" data-act="savLienDossier" data-id="' + d.id + '">Lien SAV pour le client</button>' : '') + '</div></div>';
+  }
   /* ================================================================
    * FENÊTRES (FORMULAIRES)
    * ================================================================ */
@@ -1490,6 +2606,37 @@
         }
       });
     },
+    demandeConge(direct) {
+      const admin = estAdmin();
+      const motifs = motifsAbsence();
+      const cren = (name) => '<select name="' + name + '" aria-label="Créneau"><option value="journee">Journée</option><option value="matin">Matin</option><option value="apres_midi">Après-midi</option></select>';
+      fenetre({
+        titre: direct ? 'Saisir une absence validée' : 'Demande d\'absence',
+        sousTitre: direct ? 'Elle est validée tout de suite (par exemple le calendrier école d\'un apprenti).' : esc(S.data.reglages.phraseConges || ''),
+        corps: (direct ? champ('Technicien *', '<select name="email">' + techniciens().map((u) => '<option value="' + esc(u.email) + '">' + esc(u.nom || u.email) + '</option>').join('') + '</select>') : '') +
+          champ('Motif *', '<select name="motif">' + motifs.map((m) => '<option>' + esc(m) + '</option>').join('') + '</select>') +
+          '<div class="row2">' + champ('Du *', input('dateDebut', '', 'date')) + champ('Créneau', cren('creneauDebut')) + '</div>' +
+          '<div class="row2">' + champ('Au', input('dateFin', '', 'date'), 'Vide = un seul jour.') + champ('Créneau', cren('creneauFin')) + '</div>' +
+          champ('Commentaire', '<textarea name="commentaire" rows="2"></textarea>'),
+        bouton: direct ? 'Enregistrer' : 'Envoyer la demande',
+        valider: async (v) => {
+          if (!v.dateDebut) throw new Error('Indiquez la date de début.');
+          if (v.dateFin && v.dateFin < v.dateDebut) throw new Error('La date de fin est avant la date de début.');
+          await agir('demanderConge', Object.assign({}, v, { dateFin: v.dateFin || v.dateDebut, valider: !!(direct && admin) }),
+            direct ? 'Absence enregistrée' : 'Demande envoyée');
+        }
+      });
+    },
+    deciderConge(id, decision) {
+      const c = (S.data.conges || []).find((x) => x.id === id);
+      fenetre({
+        titre: decision === 'accepte' ? 'Accepter la demande' : 'Refuser la demande',
+        sousTitre: esc(nomUser(c.email)) + ' · ' + esc(c.motif) + ' ' + periodeConge(c),
+        corps: champ('Message pour ' + esc(prenom(c.email)) + ' (facultatif)', '<textarea name="reponse" rows="3"></textarea>', 'Il part par mail avec la réponse.'),
+        bouton: decision === 'accepte' ? 'Accepter' : 'Refuser', classe: decision === 'accepte' ? 'green' : 'danger',
+        valider: (v) => agir('deciderConge', { id, decision, reponse: v.reponse }, decision === 'accepte' ? 'Absence acceptée' : 'Absence refusée')
+      });
+    },
     confirmer(titre, texte, bouton, fn, classe) {
       fenetre({ titre, corps: '<p>' + texte + '</p>', bouton, classe: classe || 'primary', valider: fn });
     },
@@ -1646,7 +2793,7 @@
     });
   }
   /** Envoie un fichier (PDF ou photo) au programme Google */
-  async function televerser(file, type, dossierId, commandeId, nomChoisi) {
+  async function televerser(file, type, dossierId, commandeId, nomChoisi, extra) {
     if (file.size > 20 * 1024 * 1024) throw new Error('Fichier trop lourd (20 Mo maximum).');
     let b64, mime = file.type, nom = file.name;
     const ext = (file.name.match(/\.[a-z0-9]{2,5}$/i) || [''])[0];
@@ -1663,7 +2810,7 @@
       nomFichier = nomChoisi + (mime === 'image/jpeg' && file.type !== 'image/jpeg' ? '.jpg' : ext);
     }
     toast('Envoi en cours…');
-    await agir('envoyerFichier', { dossierId, commandeId: commandeId || '', type, base64: b64, mime, nom, nomFichier },
+    await agir('envoyerFichier', Object.assign({ dossierId, commandeId: commandeId || '', type, base64: b64, mime, nom, nomFichier }, extra || {}),
       { arc: 'PDF de l\'ARC enregistré', reception: 'Photo de réception enregistrée', pv: 'Document du PV enregistré', reserve: 'Photo de réserve enregistrée', devis: 'Document du devis enregistré', divers: 'Document enregistré' }[type] || 'Photo enregistrée');
   }
 
@@ -1689,6 +2836,10 @@
 
   const ACTIONS = {
     logout: () => deconnecter(),
+    demandeConge: (el) => FORMS.demandeConge(!!el.dataset.direct),
+    deciderConge: (el) => FORMS.deciderConge(el.dataset.id, el.dataset.v),
+    annulerConge: (el) => FORMS.confirmer('Retirer cette absence ?', 'Elle sera supprimée' + (estAdmin() ? ' (et retirée de l\'agenda si elle y était).' : '.'), 'Retirer',
+      () => agir('annulerConge', { id: el.dataset.id }, 'Absence retirée'), 'danger'),
     installer: async () => {
       if (!invitationInstall) return;
       invitationInstall.prompt();
@@ -1708,7 +2859,50 @@
       await afficher();
     }),
     devisFait: (el) => FORMS.devisFait(el.dataset.id),
-    ignorer: (el) => FORMS.confirmer('Ignorer ce rendez-vous ?', 'Il ne sera plus proposé dans les devis à faire. Vous le retrouverez dans les archives.', 'Ignorer',
+    savNouveau: (el) => formSav(el && el.dataset ? (el.dataset.id || '') : ''),
+    savFact: (el) => essayer(async () => { await agir('savModifier', { id: el.dataset.id, facturation: el.dataset.v }, el.dataset.v === 'facture' ? 'Marqué facturé' : 'Marqué à facturer'); await afficher(); }),
+    savFiltre: (el) => { S.savFiltre = el.dataset.f; afficher(); },
+    savStatut: (el) => essayer(async () => { await agir('savModifier', { id: el.dataset.id, statut: el.dataset.statut }, 'Statut mis à jour'); await afficher(); }),
+    savLienUnique: () => essayer(async () => { const r = await api('savLien', {}); await copierLien(r.url, 'Lien unique copié : envoyez-le au client'); }),
+    savLienDossier: (el) => essayer(async () => { const r = await api('savLien', { dossierId: el.dataset.id }); await copierLien(r.url, 'Lien copié : le client signale son SAV sur ce chantier'); }),
+    savSuppr: (el) => FORMS.confirmer('Supprimer cette demande ?', 'La demande, ses heures, son matériel et ses photos seront effacés.', 'Supprimer',
+      () => agir('savSupprimer', { id: el.dataset.id }, 'SAV supprimé').then(() => { location.hash = '#/sav'; }), 'danger'),
+    savLigneSuppr: (el) => essayer(async () => { await agir('savLigneSupprimer', { id: el.dataset.id }, 'Ligne retirée'); await afficher(); }),
+    savHeures: (el) => {
+      const id = el.dataset.id;
+      fenetre({
+        titre: 'Heures passées en SAV',
+        corps: champ('Date', input('date', today(), 'date')) + champ('Heures *', input('heures', '', 'number', 'min="0.25" max="24" step="0.25" inputmode="decimal" placeholder="Ex. : 1,5"')) +
+          champ('Ce qui a été fait (facultatif)', input('libelle', '', 'text', 'placeholder="Ex. : réglage de la porte"')),
+        valider: async (v) => { await agir('savLigne', { savId: id, genre: 'temps', date: v.date, heures: v.heures, libelle: v.libelle }, 'Heures enregistrées'); }
+      });
+    },
+    savMateriel: (el) => {
+      const id = el.dataset.id;
+      fenetre({
+        titre: 'Matériel utilisé en SAV',
+        corps: champ('Matériel *', input('libelle', '', 'text', 'placeholder="Ex. : charnière, vis, joint"')) + champ('Quantité', input('quantite', '1')) +
+          (estAdmin() ? champ('Montant en € (facultatif)', input('montant', '', 'number', 'min="0" step="0.01" inputmode="decimal"')) : ''),
+        valider: async (v) => { await agir('savLigne', { savId: id, genre: 'materiel', libelle: v.libelle, quantite: v.quantite, montant: v.montant }, 'Matériel enregistré'); }
+      });
+    },
+    savModifier: (el) => {
+      const s = (S.data.sav || []).find((x) => x.id === el.dataset.id);
+      const techs = (S.data.users || []).filter((u) => u.actif !== 'non');
+      const o = (v, cur, lib) => '<option value="' + v + '"' + (cur === v ? ' selected' : '') + '>' + lib + '</option>';
+      fenetre({
+        titre: 'Modifier le SAV', sousTitre: esc(savTitre(s)),
+        corps: champ('Statut', '<select name="statut">' + Object.keys(SAV_STATUT).map((k) => o(k, s.statut, SAV_STATUT[k])).join('') + '</select>') +
+          champ('Urgence', '<select name="urgence">' + Object.keys(SAV_URGENCE).map((k) => o(k, s.urgence, SAV_URGENCE[k])).join('') + '</select>') +
+          champ('Garantie', '<select name="garantie">' + o('', s.garantie, 'À voir') + o('oui', s.garantie, 'Sous garantie') + o('non', s.garantie, 'Facturable') + '</select>') +
+          champ('Responsable', '<select name="responsable">' + o('', s.responsable, '—') + techs.map((u) => o(u.email, s.responsable, esc(u.nom || u.email))).join('') + '</select>') +
+          champ('Intervention prévue le', input('datePrevue', s.datePrevue || '', 'date')) +
+          champ('Facturation', '<select name="facturation">' + o('', s.facturation || '', 'Rien à facturer') + o('a_facturer', s.facturation, 'À facturer') + o('facture', s.facturation, 'Facturé') + '</select>') +
+          champ('Note', '<textarea name="noteFin" rows="3">' + esc(s.noteFin || '') + '</textarea>') +
+          champ('Description', '<textarea name="description" rows="4">' + esc(s.description || '') + '</textarea>'),
+        valider: async (v) => { await agir('savModifier', Object.assign({ id: s.id }, v), 'SAV mis à jour'); }
+      });
+    },    ignorer: (el) => FORMS.confirmer('Ignorer ce rendez-vous ?', 'Il ne sera plus proposé dans les devis à faire. Vous le retrouverez dans les archives.', 'Ignorer',
       () => agir('ignorer', { id: el.dataset.id }, 'Rendez-vous ignoré')),
     reponse: (el) => FORMS.reponse(el.dataset.id),
     commande: (el) => FORMS.commande(el.dataset.id),
@@ -1785,12 +2979,47 @@
       tb.lastElementChild.querySelector('input').focus();
     },
     delUser: (el) => el.closest('tr').remove(),
+    saveHoraires: () => essayer(async () => {
+      const users = Array.from(document.querySelectorAll('#f-horaires [data-horaires-user]')).map((bloc) => {
+        const horaires = {};
+        bloc.querySelectorAll('tr[data-jour]').forEach((tr) => {
+          if (tr.querySelector('[name=on]').checked) horaires[tr.dataset.jour] = [tr.querySelector('[name=deb]').value, tr.querySelector('[name=fin]').value];
+        });
+        return { email: bloc.dataset.horairesUser, limiter: bloc.querySelector('[name=limiter]').checked ? 'oui' : 'non', horaires };
+      });
+      await agir('enregistrerHoraires', {
+        actif: document.querySelector('#f-horaires [name=acces-actif]').value,
+        marge: document.querySelector('#f-horaires [name=acces-marge]').value,
+        coupeNotifs: document.querySelector('#f-horaires [name=acces-notifs]').value,
+        users
+      }, 'Horaires d\'accès enregistrés');
+      await afficher();
+    }),
+    deroger: (el) => essayer(async () => {
+      const ouvrir = el.dataset.ouvrir === 'oui';
+      await agir('deroger', { email: el.dataset.email, ouvrir }, ouvrir ? 'Accès ouvert pour aujourd\'hui' : 'Horaires rétablis');
+      await afficher();
+    }),
+    copyHoraires: (el) => {
+      const source = el.closest('[data-horaires-user]');
+      document.querySelectorAll('#f-horaires [data-horaires-user]').forEach((bloc) => {
+        if (bloc === source) return;
+        source.querySelectorAll('tr[data-jour]').forEach((tr) => {
+          const cible = bloc.querySelector('tr[data-jour="' + tr.dataset.jour + '"]');
+          cible.querySelector('[name=on]').checked = tr.querySelector('[name=on]').checked;
+          cible.querySelector('[name=deb]').value = tr.querySelector('[name=deb]').value;
+          cible.querySelector('[name=fin]').value = tr.querySelector('[name=fin]').value;
+        });
+      });
+      toast('Horaires copiés. Pensez à enregistrer.');
+    },
     saveUsers: () => essayer(async () => {
       const users = Array.from(document.querySelectorAll('#users-body tr')).map((tr) => ({
         email: tr.querySelector('[name=email]').value.trim().toLowerCase(),
         nom: tr.querySelector('[name=nom]').value.trim(),
         role: tr.querySelector('[name=role]').value,
         actif: tr.querySelector('[name=actif]').checked ? 'oui' : 'non',
+        chantiers: tr.querySelector('[name=chantiers]') && tr.querySelector('[name=chantiers]').checked ? 'oui' : 'non',
         canal: tr.querySelector('[name=canal]').value
       })).filter((u) => u.email);
       await agir('enregistrerUtilisateurs', { users }, 'Utilisateurs enregistrés');
@@ -1803,7 +3032,78 @@
   };
 
   function apresAffichage(page) {
-    if (page === '') {
+    if (page === 'journee' || (page === '' && $('#f-journee'))) brancherJournee();
+    if (page === '' && $('#tech-q')) {
+      const q = $('#tech-q');
+      q.oninput = () => { S.techQ = q.value; filtrerTech(); };
+      suggestionsCartes(q, '#tech-liste .terrain-card');
+      const choisir = (ev) => {
+        const b = ev.target.closest('[data-techfiltre]');
+        if (!b) return;
+        S.techFiltre = b.dataset.techfiltre;
+        document.querySelectorAll('#tech-filtres [data-techfiltre]').forEach((x) => x.classList.toggle('primary', x.dataset.techfiltre === S.techFiltre));
+        filtrerTech();
+        if (b.closest('#tech-tuiles')) $('#tech-filtres').scrollIntoView({ behavior: 'smooth', block: 'start' });
+      };
+      $('#tech-filtres').onclick = choisir;
+      $('#tech-tuiles').onclick = choisir;
+      brancherFiltres('tech', filtrerTech);
+      filtrerTech();
+    }
+    if (page === 'trajets' && $('#f-trajets')) {
+      const f = $('#f-trajets');
+      f.onclick = (ev) => {
+        const b = ev.target.closest('[data-periode]');
+        if (!b) return;
+        const p = b.dataset.periode.split('|');
+        f.du.value = p[0]; f.au.value = p[1];
+      };
+      f.onsubmit = (ev) => {
+        ev.preventDefault();
+        essayer(async () => {
+          const v = Object.fromEntries(new FormData(f));
+          if (!v.du || !v.au || v.au < v.du) throw new Error('Choisissez une période valide.');
+          toast('Préparation du PDF…');
+          const r = await api('trajetsPdf', v);
+          const bin = atob(r.base64);
+          const octets = new Uint8Array(bin.length);
+          for (let i = 0; i < bin.length; i++) octets[i] = bin.charCodeAt(i);
+          const url = URL.createObjectURL(new Blob([octets], { type: 'application/pdf' }));
+          const a = document.createElement('a');
+          a.href = url; a.download = r.nom; document.body.appendChild(a); a.click(); a.remove();
+          setTimeout(() => URL.revokeObjectURL(url), 30000);
+          toast('PDF téléchargé');
+        });
+      };
+    }
+    if (page === '' && $('#chantiers-q')) {
+      $('#chantiers-q').oninput = (ev) => {
+        const mots = motsDe(ev.target.value);
+        let n = 0;
+        document.querySelectorAll('#chantiers-liste li').forEach((li) => {
+          li.hidden = !mots.every((m) => li.dataset.cherche.indexOf(m) >= 0);
+          if (!li.hidden) n++;
+        });
+        $('#chantiers-vide').hidden = n > 0;
+      };
+      suggestionsCartes($('#chantiers-q'), '#chantiers-liste li');
+    }
+    if (page === 'terrain' && $('#terrain-q')) {
+      const q = $('#terrain-q');
+      q.oninput = () => { S.terrainQ = q.value; filtrerTerrain(); };
+      suggestionsCartes(q, '#terrain-liste .terrain-card');
+      const b = $('#terrain-termines');
+      if (b) b.onclick = () => {
+        S.terrainTermines = !S.terrainTermines;
+        b.classList.toggle('primary', S.terrainTermines);
+        b.setAttribute('aria-pressed', String(S.terrainTermines));
+        b.textContent = (S.terrainTermines ? 'Masquer' : 'Afficher') + b.textContent.replace(/^(Masquer|Afficher)/, '');
+        filtrerTerrain();
+      };
+      brancherFiltres('terrain', filtrerTerrain);
+      filtrerTerrain();
+    }
+    if (page === '' && $('#loupe')) {
       const inp = $('#loupe');
       const box = $('#loupe-res');
       const chercher = () => {
@@ -1848,6 +3148,10 @@
         ev.preventDefault();
         const v = {};
         new FormData(ev.target).forEach((val, k) => { v[k] = String(val).trim(); });
+        delete v.jourOuvre;
+        const jo = Array.from(ev.target.querySelectorAll('input[name=jourOuvre]:checked')).map((c) => c.value);
+        if (!jo.length) { toast('Cochez au moins un jour travaillé.'); return; }
+        v.joursOuvres = [1, 2, 3, 4, 5, 6, 0].filter((n) => jo.indexOf(String(n)) >= 0).join(',');
         essayer(async () => { await agir('enregistrerReglages', v, 'Réglages enregistrés'); await afficher(); });
       };
     }
@@ -1877,6 +3181,20 @@
   });
   document.addEventListener('change', (ev) => {
     const t = ev.target;
+    if (t.matches('input[type=file][data-savfichier]')) {
+      const fichiers = Array.from(t.files || []);
+      const sid = t.dataset.id;
+      const sav = (S.data.sav || []).find((x) => x.id === sid);
+      if (fichiers.length && sav) {
+        essayer(async () => {
+          try {
+            for (let i = 0; i < fichiers.length; i++) await televerser(fichiers[i], 'sav', sav.dossierId || '', '', null, { savId: sid });
+            await afficher();
+          } finally { t.value = ''; }
+        });
+      }
+      return;
+    }
     if (t.matches('input[type=file][data-upload]')) envoyerFichier(t);
     if (t.matches('input[data-canal]')) {
       essayer(async () => { await agir('monCanal', { canal: t.value }, 'Choix enregistré'); });
