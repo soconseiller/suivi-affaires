@@ -392,3 +392,7 @@ table.equipe td.jour { min-width: 92px; font-size: 13px; }
 .sav-chiffres strong { font-size: 22px; color: var(--navy); }
 .sav-chiffres span { color: var(--muted); font-size: 13px; }
 select[data-savliste] { width: 100%; margin-top: 6px; }
+
+/* Réglages › Modules */
+.module-ligne { display: flex; gap: 10px; align-items: flex-start; padding: 10px 0; border-top: 1px solid var(--line, #E3E3E1); margin: 0; }
+.module-ligne input { margin-top: 4px; }
