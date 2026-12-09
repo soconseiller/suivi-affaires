@@ -301,7 +301,9 @@
 
   function dessinerMenu(route) {
     const c = compteurs();
-    const lien = (href, label, n, late) =>
+    const MOD_LIEN = { '#/devis': 'devis', '#/relances': 'devis', '#/commandes': 'commandes', '#/planning': 'chantiers', '#/facturer': 'chantiers', '#/terrain': 'chantiers',
+      '#/journee': 'equipe', '#/equipe': 'equipe', '#/conges': 'equipe', '#/trajets': 'equipe', '#/telephone': 'notifs' };
+    const lien = (href, label, n, late) => (MOD_LIEN[href] && !modActif(MOD_LIEN[href])) ? '' :
       '<a href="' + href + '" class="' + (route === href ? 'active' : '') + '">' + label +
       (n ? '<span class="badge' + (late ? ' late' : '') + '">' + n + '</span>' : '') + '</a>';
     const u = S.data.user;
@@ -318,7 +320,7 @@
       lien('#/', 'Tableau de bord') +
       lien('#/devis', 'Devis à faire', c.devis, c.devisRetard) +
       lien('#/relances', 'Relances clients', c.relancesDues || '', c.relancesDues) +
-      lien('#/commandes', 'Commandes', c.materiel + c.arc + c.receptions, c.materielRetard + c.arcRetard + c.receptionsRetard) +
+      lien('#/commandes', 'Commandes', c.materiel + (modActif('arc') ? c.arc : 0) + c.receptions, c.materielRetard + (modActif('arc') ? c.arcRetard : 0) + c.receptionsRetard) +
       lien('#/planning', 'Planning', c.aPlanifier, false) +
       lien('#/facturer', 'À facturer', c.factures, c.factures) +
       lien('#/archives', 'Archives') +
@@ -351,7 +353,11 @@
     const main = $('#main');
     try {
       let html;
-      switch (parts[0] || '') {
+      const MOD_PAGE = { devis: 'devis', relances: 'devis', commandes: 'commandes', planning: 'chantiers', facturer: 'chantiers', terrain: 'chantiers',
+        journee: 'equipe', equipe: 'equipe', conges: 'equipe', trajets: 'equipe', telephone: 'notifs', sav: 'sav' };
+      const modPage = MOD_PAGE[parts[0]];
+      if (modPage && !modActif(modPage)) html = '<div class="empty">Cette partie de l\'appli est éteinte. <a href="#/">Retour au tableau de bord</a>' + (estAdmin() ? ' · <a href="#/reglages">Réglages › Modules</a>' : '') + '</div>';
+      else switch (parts[0] || '') {
         case '': html = estAdmin() ? vueAccueil() : vueTableauTech(); break;
         case 'journee': html = vueJournee(parts[1], parts[2] ? decodeURIComponent(parts[2]) : ''); break;
         case 'conges': html = vueConges(); break;
@@ -1900,7 +1906,9 @@
     const opt = (v, cur, label) => '<option value="' + v + '"' + (String(cur) === String(v) ? ' selected' : '') + '>' + label + '</option>';
     const heures = (cur) => Array.from({ length: 24 }, (_, h) => opt(h, cur, h + ' h')).join('');
 
-    const mails = S.data.mails.map((m) => {
+    const modDuMail = (cle) => (S.data.modules || []).find((x) => (x.mails || []).indexOf(cle) >= 0);
+    const mailsCaches = S.data.mails.filter((m) => { const md = modDuMail(m.cle); return md && !modActif(md.cle); });
+    const mails = S.data.mails.filter((m) => mailsCaches.indexOf(m) < 0).map((m) => {
       const jours = String(m.jours || '').split(',');
       const k = m.cle;
       const avecDelai = !!LIB_DELAI[k];
@@ -1932,6 +1940,7 @@
     const users = S.data.users.map((u, i) => ligneUser(u, i)).join('');
 
     return '<div class="page-head"><div><h1>Réglages</h1><p>Tout ce que l\'entreprise peut adapter sans toucher au code.</p></div></div>' +
+      blocModules() +
       '<form class="card" id="f-reglages"><h2>Entreprise et agenda</h2>' +
       '<div class="row2"><label class="field"><span>Nom de l\'entreprise</span><input type="text" name="entreprise" value="' + esc(r.entreprise) + '"></label>' +
       '<label class="field"><span>Adresse contact</span><input type="email" name="emailContact" value="' + esc(r.emailContact) + '"><small>Reçoit les mails quand aucune adresse n\'est précisée.</small></label></div>' +
@@ -1972,7 +1981,8 @@
       '<div class="help">Dans l\'objet et le texte, ces mots entre accolades sont remplacés automatiquement : ' +
       ['client', 'numero_devis', 'date_rdv', 'numero_commande', 'date_validation', 'chantier', 'fournisseur', 'date_livraison', 'quand', 'reception', 'receptionne_par', 'numero_bl', 'pv', 'reserves', 'periodes', 'action', 'lieu', 'avancement', 'pourcentage', 'commentaire', 'prochaine_relance', 'entreprise']
         .map((x) => '<code>{' + x + '}</code>').join(' ') + '. Un bouton « Ouvrir le dossier » est ajouté en bas de chaque mail.</div>' +
-      mails + '<button class="btn primary" data-act="saveMails" style="margin-top:6px">Enregistrer les mails</button></div>' +
+      mails + (mailsCaches.length ? '<p class="muted small">' + mailsCaches.length + ' mail(s) masqué(s) : ils dépendent d\'un module éteint et ne partent pas.</p>' : '') +
+      '<button class="btn primary" data-act="saveMails" style="margin-top:6px">Enregistrer les mails</button></div>' +
 
       blocHoraires() +
       '<div class="card"><h2>Utilisateurs</h2><p class="muted small" style="margin-top:0">Seules ces adresses Google peuvent se connecter. Elles ont aussi accès aux PDF et photos dans Google Drive. « Téléphone » demande que la personne ait activé les notifications dans « Mon téléphone » ; sinon, elle reçoit le mail.</p>' +
@@ -1981,6 +1991,17 @@
 
       '<div class="card"><h2>Données de démonstration</h2><p class="muted small" style="margin-top:0">Neuf dossiers fictifs à toutes les étapes, pour essayer l\'appli. Ils sont marqués « démo » et se suppriment d\'un clic sans toucher aux vrais dossiers.</p>' +
       '<div class="actions"><button class="btn" data-act="demoCharger">Charger la démo</button><button class="btn danger" data-act="demoSupprimer">Supprimer la démo</button></div></div>';
+  }
+
+  /** Réglages › Modules : allumer ou éteindre les grandes parties de l'appli */
+  function blocModules() {
+    const defs = S.data.modules || [];
+    if (!defs.length) return '';
+    return '<form class="card" id="f-modules"><h2>Modules</h2>' +
+      '<p class="muted small" style="margin-top:0">Allumez ou éteignez les parties de l\'appli. Une partie éteinte disparaît du menu et n\'envoie plus aucun mail. Rien n\'est effacé : vous pouvez la rallumer quand vous voulez.</p>' +
+      defs.map((m) => '<label class="check module-ligne"><input type="checkbox" name="mod_' + esc(m.cle) + '"' + (modActif(m.cle) ? ' checked' : '') + '>' +
+        '<span><strong>' + esc(m.nom) + '</strong><br><span class="muted small">' + esc(m.desc) + '</span></span></label>').join('') +
+      '<div class="actions" style="margin-top:12px"><button class="btn primary" type="submit">Enregistrer les modules</button></div></form>';
   }
 
   function ligneUser(u, i) {
@@ -3142,6 +3163,13 @@
           S.dossier.dossier.avancement = r.value;
         });
       }
+    }
+    if (page === 'reglages' && $('#f-modules')) {
+      $('#f-modules').onsubmit = (ev) => {
+        ev.preventDefault();
+        const liste = (S.data.modules || []).filter((m) => ev.target.elements['mod_' + m.cle].checked).map((m) => m.cle).join(',');
+        essayer(async () => { await agir('enregistrerReglages', { modules: liste }, 'Modules enregistrés'); await afficher(); });
+      };
     }
     if (page === 'reglages') {
       $('#f-reglages').onsubmit = (ev) => {
