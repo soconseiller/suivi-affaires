@@ -301,7 +301,7 @@
 
   function dessinerMenu(route) {
     const c = compteurs();
-    const MOD_LIEN = { '#/devis': 'devis', '#/relances': 'devis', '#/commandes': 'commandes', '#/planning': 'chantiers', '#/facturer': 'chantiers', '#/terrain': 'chantiers',
+    const MOD_LIEN = { '#/devis': 'devis', '#/relances': 'devis', '#/valides': 'devis', '#/commandes': 'commandes', '#/planning': 'chantiers', '#/facturer': 'chantiers', '#/terrain': 'chantiers',
       '#/journee': 'equipe', '#/equipe': 'equipe', '#/conges': 'equipe', '#/trajets': 'equipe', '#/telephone': 'notifs' };
     const lien = (href, label, n, late) => (MOD_LIEN[href] && !modActif(MOD_LIEN[href])) ? '' :
       '<a href="' + href + '" class="' + (route === href ? 'active' : '') + '">' + label +
@@ -320,6 +320,7 @@
       lien('#/', 'Tableau de bord') +
       lien('#/devis', 'Devis à faire', c.devis, c.devisRetard) +
       lien('#/relances', 'Relances clients', c.relancesDues || '', c.relancesDues) +
+      lien('#/valides', 'Devis validés') +
       lien('#/commandes', 'Commandes', c.materiel + (modActif('arc') ? c.arc : 0) + c.receptions, c.materielRetard + (modActif('arc') ? c.arcRetard : 0) + c.receptionsRetard) +
       lien('#/planning', 'Planning', c.aPlanifier, false) +
       lien('#/facturer', 'À facturer', c.factures, c.factures) +
@@ -353,7 +354,7 @@
     const main = $('#main');
     try {
       let html;
-      const MOD_PAGE = { devis: 'devis', relances: 'devis', commandes: 'commandes', planning: 'chantiers', facturer: 'chantiers', terrain: 'chantiers',
+      const MOD_PAGE = { devis: 'devis', relances: 'devis', valides: 'devis', commandes: 'commandes', planning: 'chantiers', facturer: 'chantiers', terrain: 'chantiers',
         journee: 'equipe', equipe: 'equipe', conges: 'equipe', trajets: 'equipe', telephone: 'notifs', sav: 'sav' };
       const modPage = MOD_PAGE[parts[0]];
       if (modPage && !modActif(modPage)) html = '<div class="empty">Cette partie de l\'appli est éteinte. <a href="#/">Retour au tableau de bord</a>' + (estAdmin() ? ' · <a href="#/reglages">Réglages › Modules</a>' : '') + '</div>';
@@ -369,6 +370,7 @@
         case 'planning': html = vuePlanning(); break;
         case 'facturer': html = vueFacturer(); break;
         case 'archives': html = vueArchives(); break;
+        case 'valides': html = estAdmin() ? vueValides() : '<div class="empty">Réservé aux administrateurs.</div>'; break;
         case 'reglages': html = estAdmin() ? vueReglages() : '<div class="empty">Réservé aux administrateurs.</div>'; break;
         case 'telephone': html = vueTelephone(); break;
         case 'sav': html = !modActif('sav') ? '<div class="empty">Le SAV n\'est pas activé (Réglages &gt; Modules).</div>' : parts[1] ? vueSavFiche(parts[1]) : vueSav(); break;
@@ -762,6 +764,52 @@
             (f.type === 'finale' ? btnRetour(d) : '<button class="btn ghost" data-act="modifFacture" data-id="' + f.id + '">Modifier</button>')
         });
       }).join('') + '</div>' : vide('Aucune facture à faire.'));
+  }
+
+  /* ================================================================
+   * DEVIS VALIDÉS : liste des devis signés, par période, avec le taux d'acceptation
+   * ================================================================ */
+  const PERIODES_DV = [['mois', 'Ce mois-ci'], ['trimestre', '3 derniers mois'], ['annee', 'Cette année'], ['tout', 'Tout']];
+  function debutPeriode(p) {
+    const t = today();
+    if (p === 'mois') return t.slice(0, 8) + '01';
+    if (p === 'trimestre') return addDays(t, -91);
+    if (p === 'annee') return t.slice(0, 5) + '01-01';
+    return '';
+  }
+  function vueValides() {
+    const p = S.dvPeriode || 'annee';
+    return '<div class="page-head"><div><h1>Devis validés</h1><p>Les devis signés par les clients, du plus récent au plus ancien.</p></div></div>' +
+      '<div class="actions" style="margin-bottom:12px">' + PERIODES_DV.map((x) => '<button type="button" class="btn small' + (x[0] === p ? ' primary' : '') + '" data-act="dvPeriode" data-p="' + x[0] + '">' + x[1] + '</button>').join('') + '</div>' +
+      '<div class="card" style="margin-bottom:16px"><label class="field" style="margin:0"><span>Rechercher</span>' +
+      '<input type="text" id="dv-q" placeholder="Client, chantier, numéro de devis…" autocomplete="off"></label></div>' +
+      '<div id="dv-res"></div>';
+  }
+  function resultatsValides(q) {
+    const n = (x) => String(x || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+    const qq = n(q).trim();
+    const debut = debutPeriode(S.dvPeriode || 'annee');
+    const dansPeriode = (date) => date && (!debut || date >= debut);
+    const ds = S.data.dossiers.filter((d) => dansPeriode(d.dateValidation) && d.etape !== 'refuse' && d.etape !== 'ignore')
+      .filter((d) => !qq || n([d.client, d.titreRdv, d.numDevis, d.numCommande, d.chantier, d.lieu].join(' ')).indexOf(qq) >= 0)
+      .sort((a, b) => (a.dateValidation < b.dateValidation ? 1 : -1));
+    // Taux : devis envoyés sur la période, et combien ont été validés
+    const envoyes = S.data.dossiers.filter((d) => dansPeriode(d.dateDevis));
+    const acceptes = envoyes.filter((d) => d.dateValidation && d.etape !== 'refuse' && d.etape !== 'ignore');
+    const refuses = envoyes.filter((d) => d.etape === 'refuse');
+    const attente = envoyes.filter((d) => d.etape === 'devis_envoye');
+    const taux = envoyes.length ? Math.round((100 * acceptes.length) / envoyes.length) : null;
+    $('#dv-res').innerHTML =
+      '<div class="card" style="margin-bottom:16px"><div class="sav-chiffres">' +
+      '<div><strong>' + ds.length + '</strong><span>devis validé' + (ds.length > 1 ? 's' : '') + '</span></div>' +
+      '<div><strong>' + (taux === null ? '–' : taux + ' %') + '</strong><span>des devis envoyés sur la période sont acceptés</span></div>' +
+      '<div><strong>' + attente.length + '</strong><span>en attente de réponse</span></div>' +
+      '<div><strong>' + refuses.length + '</strong><span>refusé' + (refuses.length > 1 ? 's' : '') + '</span></div>' +
+      '</div></div>' +
+      (ds.length ? '<div class="list">' + ds.map((d) => ligne(d, {
+        meta: [pillEtape(d), 'Validé le ' + fr(d.dateValidation), d.numDevis && 'Devis ' + esc(d.numDevis), d.dateDevis && 'envoyé le ' + fr(d.dateDevis),
+          Number(d.nbRelances) ? 'après ' + Number(d.nbRelances) + ' relance' + (Number(d.nbRelances) > 1 ? 's' : '') : '', d.chantier && esc(d.chantier)]
+      })).join('') + '</div>' : vide(qq ? 'Aucun devis validé ne correspond.' : 'Aucun devis validé sur cette période.'));
   }
 
   function vueArchives() {
@@ -2930,6 +2978,7 @@
     },    ignorer: (el) => FORMS.confirmer('Ignorer ce rendez-vous ?', 'Il ne sera plus proposé dans les devis à faire. Vous le retrouverez dans les archives.', 'Ignorer',
       () => agir('ignorer', { id: el.dataset.id }, 'Rendez-vous ignoré')),
     reponse: (el) => FORMS.reponse(el.dataset.id),
+    dvPeriode: (el) => { S.dvPeriode = el.dataset.p; afficher(); },
     reviser: (el) => FORMS.confirmer('Devis à réviser ?', 'Le devis revient dans « Devis à faire » demain, et le compteur de relances repart à zéro.', 'À réviser',
       () => agir('reviserDevis', { id: el.dataset.id }, 'Devis remis à faire')),
     commande: (el) => FORMS.commande(el.dataset.id),
@@ -3154,6 +3203,11 @@
         if (ev.key === 'Enter') { const a = box.querySelector('a'); if (a) location.hash = a.getAttribute('href'); }
         if (ev.key === 'Escape') { inp.value = ''; chercher(); }
       };
+    }
+    if (page === 'valides' && $('#dv-q')) {
+      const q = $('#dv-q');
+      resultatsValides('');
+      q.oninput = () => resultatsValides(q.value);
     }
     if (page === 'archives') {
       const s = $('#search');
