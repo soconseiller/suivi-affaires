@@ -152,7 +152,7 @@
     (c.receptionStatut === 'non_conforme' || c.receptionStatut === 'partielle' ? 'Nouvelle réception' : 'Valider la réception') + '</button>';
 
   const enRetard = {
-    devis: (d) => d.etape === 'devis_a_faire' && d.dateRdv && addDays(d.dateRdv, delai('devis_a_faire')) <= today(),
+    devis: (d) => d.etape === 'devis_a_faire' && (d.reviserDue ? d.reviserDue <= today() : d.dateRdv && addDays(d.dateRdv, delai('devis_a_faire')) <= today()),
     relance: (d) => d.etape === 'devis_envoye' && d.prochaineRelance && d.prochaineRelance <= today(),
     materiel: (d) => d.etape === 'commande' && d.dateValidation && addDays(d.dateValidation, delai('commande_materiel')) <= today(),
     arc: (c) => c.arcControle === 'nc' ? !!c.arcDemande && addDays(c.arcDemande, delai('arc_nc_relance')) <= today()
@@ -657,7 +657,8 @@
       '<div class="actions"><button class="btn" data-act="nouveau">+ Nouveau dossier</button><button class="btn primary" data-act="scan">Lire l\'agenda maintenant</button></div></div>' +
       (ds.length ? '<div class="list">' + ds.map((d) => ligne(d, {
         late: enRetard.devis(d),
-        meta: ['Rdv ' + fr(d.dateRdv, true) + (d.heureRdv ? ' à ' + d.heureRdv.replace(':', 'h') : ''), d.lieu && esc(d.lieu), d.client && d.titreRdv !== d.client && esc(d.titreRdv)],
+        lateLabel: d.reviserDue ? 'à réviser' : 'en retard',
+        meta: [d.reviserDue ? '<span class="pill amber">Devis à réviser</span>' : '', 'Rdv ' + fr(d.dateRdv, true) + (d.heureRdv ? ' à ' + d.heureRdv.replace(':', 'h') : ''), d.lieu && esc(d.lieu), d.client && d.titreRdv !== d.client && esc(d.titreRdv)],
         note: d.descriptionRdv ? d.descriptionRdv.slice(0, 200) : '',
         actions: '<button class="btn primary" data-act="devisFait" data-id="' + d.id + '">Devis fait</button>' +
           '<button class="btn" data-act="ignorer" data-id="' + d.id + '">Ignorer</button>'
@@ -671,9 +672,11 @@
         const late = enRetard.relance(d);
         return ligne(d, {
           late: late, lateLabel: 'à relancer',
-          meta: ['Devis <strong>' + esc(d.numDevis) + '</strong> du ' + fr(d.dateDevis), 'Relance ' + fr(d.prochaineRelance, true) + ' (' + relatif(d.prochaineRelance) + ')'],
+          meta: ['Devis <strong>' + esc(d.numDevis) + '</strong> du ' + fr(d.dateDevis), 'Relance ' + fr(d.prochaineRelance, true) + ' (' + relatif(d.prochaineRelance) + ')',
+            Number(d.nbRelances) ? '<span class="pill">relancé ' + Number(d.nbRelances) + ' fois</span>' : ''],
           note: d.notesRelance,
-          actions: '<button class="btn primary" data-act="reponse" data-id="' + d.id + '">Réponse du client</button>', retour: true
+          actions: '<button class="btn primary" data-act="reponse" data-id="' + d.id + '">Réponse du client</button>' +
+            '<button class="btn ghost" data-act="reviser" data-id="' + d.id + '">À réviser</button>', retour: true
         });
       }).join('') + '</div>' : vide('Aucun devis en attente de réponse.'));
   }
@@ -869,7 +872,8 @@
     let actions = '';
     switch (d.etape) {
       case 'devis_a_faire': actions = '<button class="btn primary" data-act="devisFait" data-id="' + d.id + '">Devis fait</button><button class="btn" data-act="ignorer" data-id="' + d.id + '">Ignorer</button>'; break;
-      case 'devis_envoye': actions = '<button class="btn primary" data-act="reponse" data-id="' + d.id + '">Réponse du client</button>'; break;
+      case 'devis_envoye': actions = '<button class="btn primary" data-act="reponse" data-id="' + d.id + '">Réponse du client</button><button class="btn" data-act="reviser" data-id="' + d.id + '">À réviser</button>'; break;
+      case 'refuse': actions = '<button class="btn" data-act="reviser" data-id="' + d.id + '">Refaire un devis (à réviser)</button>'; break;
       case 'commande': actions = '<button class="btn primary" data-act="commande" data-id="' + d.id + '">Commande matériel passée</button><button class="btn" data-act="planifier" data-id="' + d.id + '">Planifier</button>'; break;
       case 'materiel': actions = '<button class="btn primary" data-act="planifier" data-id="' + d.id + '">Planifier le chantier</button><button class="btn" data-act="commande" data-id="' + d.id + '">Autre commande</button>'; break;
       case 'planifie': case 'en_cours': actions = '<a class="btn primary" href="#/terrain/' + d.id + '">Infos chantier</a><button class="btn" data-act="commande" data-id="' + d.id + '">Autre commande</button>'; break;
@@ -2926,6 +2930,8 @@
     },    ignorer: (el) => FORMS.confirmer('Ignorer ce rendez-vous ?', 'Il ne sera plus proposé dans les devis à faire. Vous le retrouverez dans les archives.', 'Ignorer',
       () => agir('ignorer', { id: el.dataset.id }, 'Rendez-vous ignoré')),
     reponse: (el) => FORMS.reponse(el.dataset.id),
+    reviser: (el) => FORMS.confirmer('Devis à réviser ?', 'Le devis revient dans « Devis à faire » demain, et le compteur de relances repart à zéro.', 'À réviser',
+      () => agir('reviserDevis', { id: el.dataset.id }, 'Devis remis à faire')),
     commande: (el) => FORMS.commande(el.dataset.id),
     modifCommande: (el) => FORMS.modifCommande(el.dataset.id),
     arc: (el) => essayer(async () => { await agir('modifierCommande', { id: el.dataset.id, arcControle: el.dataset.v }, 'ARC conforme'); await afficher(); }),
