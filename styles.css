@@ -453,3 +453,7 @@ html[data-theme=sombre] img[src*="thumbnail"] { opacity: .92; }
 .chat-boutons { display: flex; flex-direction: column; gap: 6px; }
 .ia-etapes { margin: 8px 0; padding-left: 20px; }
 .ia-etapes li { margin-bottom: 6px; }
+
+/* ---------- Chantiers par tranches ---------- */
+.tr-ligne { border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px 6px; margin-bottom: 10px; }
+.tr-liste { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
