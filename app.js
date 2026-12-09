@@ -985,7 +985,9 @@
       ]) + '<div class="progress-line" style="margin:12px 0 4px"><div class="progress"><span style="width:' + (Number(d.avancement) || 0) + '%"></span></div><strong>' + (Number(d.avancement) || 0) + ' %</strong></div>' +
         (interventionsDe(d.id).length ? '<div class="small muted" style="margin:14px 0 4px">Interventions</div>' + listeInterventions(interventionsDe(d.id))
           : '<p class="small muted">Dates : ' + datesChantier(d) + '</p>')
-        : '<p class="muted">Pas encore planifié.</p>') + blocHeures(d) + '</div>' +
+        : '<p class="muted">Pas encore planifié.</p>') + blocHeures(d) +
+        (d.dateValidation ? '<div class="small muted" style="margin:14px 0 4px">Temps prévu et temps passé</div>' + blocTempsChantier(d, false) : '') + '</div>' +
+        (d.dateValidation ? '<div class="card"><h2>Reste à faire</h2>' + blocRAF(d) + '</div><div class="card"><h2>Travaux supplémentaires</h2>' + blocTS(d) + '</div>' : '') +
       (['en_cours', 'termine', 'facture'].indexOf(d.etape) >= 0 || d.pvStatut || (S.dossier.documents || []).some((x) => x.type !== 'devis' && x.type !== 'sav')
         ? '<div class="card"><h2>PV de réception</h2>' + blocPV(d, S.dossier.documents || []) + '</div>' : '') +
       '<div class="card"><h2>Factures</h2>' + (factures.length ? '<ul class="mini-list">' + factures.map((f) =>
@@ -1843,6 +1845,90 @@
       '<p class="muted small">Le rappel « présence » part chaque jour ouvré à ' + esc((mailCfg('presence').heure || '15')) + ' h aux techniciens qui n\'ont pas encore rempli leur journée (sauf s\'ils sont en congé).</p>';
   }
 
+  /* ================================================================
+   * ÉCRAN CHANTIER : localisation, temps prévu / passé, travaux supplémentaires, reste à faire
+   * (repris de l'appli CSD)
+   * ================================================================ */
+  const LIB_UNITE = { jour: 'jour(s)', demi: 'demi-journée(s)', heure: 'heure(s)' };
+  const champTemps = (valeur, unite) => '<div class="row2">' +
+    champ('Temps prévu pour le chantier', input('tempsValeur', valeur || '', 'number', 'min="0" step="0.5" inputmode="decimal" placeholder="Ex. : 3"'), 'Vide = pas de temps prévu') +
+    champ('Unité', '<select name="tempsUnite">' + Object.keys(LIB_UNITE).map((u) => '<option value="' + u + '"' + ((unite || 'jour') === u ? ' selected' : '') + '>' + LIB_UNITE[u] + '</option>').join('') + '</select>') + '</div>';
+  /** Heures déclarées par toute l'équipe sur ce chantier (calculées par le programme) */
+  const heuresPassees = (id) => Number((S.data.heuresParChantier || {})[id]) || 0;
+
+  /** Temps prévu comparé aux heures déclarées, avec une proposition d'avancement */
+  function blocTempsChantier(d, avecProposition) {
+    const prevu = Number(d.tempsPrevu) || 0, passe = heuresPassees(d.id);
+    if (!prevu && !passe) return estAdmin() ? '<p class="muted small" style="margin:10px 0 0">Aucun temps prévu. <button type="button" class="link" data-act="modifier" data-id="' + d.id + '">Indiquer le temps prévu</button></p>' : '';
+    const pctTemps = prevu ? Math.round((passe / prevu) * 100) : 0;
+    const depasse = prevu && passe > prevu;
+    let html = '<div class="temps-chantier">' +
+      '<div class="temps-ligne"><span>Prévu</span><strong>' + (prevu ? nb(prevu) + ' h' + (d.tempsValeur ? ' <span class="muted small">(' + nb(Number(d.tempsValeur)) + ' ' + LIB_UNITE[d.tempsUnite || 'jour'] + ')</span>' : '') : '<span class="muted">non indiqué</span>') + '</strong></div>' +
+      '<div class="temps-ligne"><span>Déclaré dans « Ma journée »</span><strong>' + nb(passe) + ' h</strong></div>' +
+      (prevu ? '<div class="progress' + (depasse ? ' depasse' : '') + '" style="margin-top:6px"><span style="width:' + Math.min(100, pctTemps) + '%"></span></div>' +
+        '<div class="small ' + (depasse ? 'txt-red' : 'muted') + '" style="margin-top:4px">' + (depasse ? 'Dépassement : ' + nb(Math.round((passe - prevu) * 100) / 100) + ' h de plus que prévu' : pctTemps + ' % du temps prévu utilisé') + '</div>' : '') +
+      '</div>';
+    const pct = Number(d.avancement) || 0;
+    const fini = d.etape === 'termine' || d.etape === 'facture';
+    if (avecProposition && prevu > 0 && passe > 0 && !fini) {
+      const sugg = Math.min(95, Math.max(0, Math.round((passe / prevu) * 100 / 5) * 5));
+      html += '<div class="note-orange" style="margin-top:10px"><strong>D\'après les heures :</strong> environ <strong>' + sugg + ' %</strong>.' +
+        (sugg === pct ? ' <span class="muted">C\'est le chiffre actuel.</span>' : ' <button type="button" class="btn small" data-act="pctHeures" data-id="' + d.id + '" data-pct="' + sugg + '">Utiliser ' + sugg + ' %</button>') +
+        '<div class="muted small">Vous pouvez toujours régler le curseur à la main.</div></div>';
+    }
+    return html;
+  }
+
+  function blocLocalisation(d) {
+    const pos = d.lat && d.lng ? d.lat + ',' + d.lng : '';
+    const carte = pos ? 'https://www.google.com/maps/search/?api=1&query=' + pos : (d.lieu ? 'https://www.google.com/maps/search/?api=1&query=' + encodeURIComponent(d.lieu) : '');
+    const waze = pos ? 'https://waze.com/ul?ll=' + pos + '&navigate=yes' : (d.lieu ? 'https://waze.com/ul?q=' + encodeURIComponent(d.lieu) + '&navigate=yes' : '');
+    return '<div class="adr" style="font-weight:600">' + (d.lieu ? esc(d.lieu) : '<span class="muted">Adresse non renseignée</span>') + '</div>' +
+      (d.zone ? '<div style="margin-top:6px">' + pillZone(d.zone, d.distanceKm) + '</div>' : (d.lieu && !pos ? '<div class="muted small" style="margin-top:4px">Pas encore placé sur la carte.</div>' : '')) +
+      '<div class="actions" style="margin-top:10px">' +
+      (carte ? '<a class="btn small" href="' + carte + '" target="_blank" rel="noopener">🗺️ Google Maps</a>' : '') +
+      (waze ? '<a class="btn small" href="' + waze + '" target="_blank" rel="noopener">🚗 Waze</a>' : '') +
+      '<button type="button" class="btn small" data-act="chantierAdresse" data-id="' + d.id + '">' + (d.lieu ? 'Modifier l\'adresse' : 'Saisir l\'adresse') + '</button>' +
+      '<button type="button" class="btn small" data-act="chantierPosition" data-id="' + d.id + '">📍 Je suis sur place : enregistrer la position</button></div>';
+  }
+
+  const LIB_TS = { demande: ['En attente', 'amber'], accepte: ['Acceptés', 'green'], refuse: ['Refusés', 'red'] };
+  function blocTS(d) {
+    const l = (S.data.travauxSupp || []).filter((x) => x.dossierId === d.id).sort((a, b) => ((a.creeLe || '') < (b.creeLe || '') ? 1 : -1));
+    return (l.length ? '<ul class="ts-liste">' + l.map((x) => {
+      const lib = LIB_TS[x.statut] || LIB_TS.demande;
+      return '<li class="ts-item"><div class="actions" style="align-items:center;justify-content:space-between"><span class="pill ' + lib[1] + '">' + lib[0] + '</span>' +
+        '<span class="muted small">' + fr(x.dateDemande) + ' · noté par ' + esc(x.demandePar) + '</span></div>' +
+        (x.demandeur ? '<div class="small" style="margin-top:6px"><strong>Demandé par :</strong> ' + esc(x.demandeur) + '</div>' : '') +
+        '<div style="white-space:pre-line;margin:6px 0">' + esc(x.description) + '</div>' +
+        (x.estimation ? '<div class="small"><strong>Estimation :</strong> ' + euros(Number(x.estimation)) + ' HT</div>' : '') +
+        (x.statut !== 'demande' ? '<div class="small muted" style="margin-top:4px">' + (x.statut === 'accepte' ? 'Accepté' : 'Refusé') + ' par ' + esc(x.decisionPar) + ' le ' + fr(x.dateDecision) + (x.motif ? ' · ' + esc(x.motif) : '') + '</div>' : '') +
+        (x.statut === 'demande' && estAdmin() ? '<div class="actions" style="margin-top:8px"><button class="btn green small" data-act="tsDecider" data-id="' + x.id + '" data-decision="accepte">Accepter</button>' +
+          '<button class="btn small" data-act="tsDecider" data-id="' + x.id + '" data-decision="refuse">Refuser</button></div>' : '') + '</li>';
+    }).join('') + '</ul>' : '<p class="muted small" style="margin-top:0">Aucune demande pour ce chantier.</p>') +
+      '<div class="actions" style="margin-top:10px"><button class="btn" data-act="tsNouveau" data-id="' + d.id + '">+ Signaler des travaux supplémentaires</button></div>';
+  }
+
+  function blocRAF(d) {
+    const l = (S.data.resteAFaire || []).filter((x) => x.dossierId === d.id).sort((a, b) => ((a.creeLe || '') < (b.creeLe || '') ? -1 : 1));
+    const ouverts = l.filter((x) => x.fait !== 'oui').length;
+    const dd = parId(d.id) || d;
+    const moiNom = S.data.user.nom || S.data.user.email;
+    return '<div class="raf" data-dos="' + d.id + '">' +
+      (l.length ? '<div class="actions" style="align-items:center;margin-bottom:8px"><span class="pill ' + (ouverts ? 'amber' : 'green') + '">' + (ouverts ? ouverts + ' à faire' : 'Tout est fait') + '</span>' +
+        (dd.rafValide === 'oui' ? '<span class="pill green">Fin de chantier validée le ' + fr(dd.rafValideLe) + '</span>' : '') + '</div>' +
+        '<ul class="mini-list raf-liste">' + l.map((x) => '<li class="' + (x.fait === 'oui' ? 'raf-fait' : '') + '"><label class="check" style="margin:0"><input type="checkbox" data-rafcoche data-id="' + x.id + '"' + (x.fait === 'oui' ? ' checked' : '') + '> <span>' + esc(x.libelle) +
+          (x.source === 'pv' ? ' <span class="pill">réserve du PV</span>' : '') + '</span></label>' +
+          '<span class="actions" style="justify-content:flex-end"><span class="muted small">' + (x.fait === 'oui' && x.faitPar ? esc(x.faitPar) + ' · ' + fr(x.faitLe) : '') + '</span>' +
+          (estAdmin() || x.creePar === moiNom ? '<button type="button" class="link danger" data-act="rafSuppr" data-id="' + x.id + '">retirer</button>' : '') + '</span></li>').join('') + '</ul>'
+        : '<p class="muted small" style="margin-top:0">Rien dans la liste. Notez ce qui reste à faire avant la fin du chantier (les réserves d\'un PV s\'ajoutent ici toutes seules).</p>') +
+      '<label class="field" style="margin-top:8px"><span class="muted small" style="font-weight:400">Une ligne par chose à faire. Pour dicter, touchez le micro du clavier.</span>' +
+      '<textarea id="raf-txt" rows="2" placeholder="Ex. : poser le joint de la porte d\'entrée"></textarea></label>' +
+      '<div class="actions"><button class="btn" data-act="rafAjout" data-id="' + d.id + '">Ajouter</button>' +
+      (estAdmin() && l.length && !ouverts && dd.rafValide !== 'oui' ? '<button class="btn green" data-act="rafValider" data-id="' + d.id + '">Valider la fin du chantier</button>' : '') + '</div>' +
+      '</div>';
+  }
+
   function vueTerrainChantier() {
     const { dossier: d, commentaires, factures, commandes } = S.dossier;
     const pct = Number(d.avancement) || 0;
@@ -1853,12 +1939,16 @@
       (d.lieu ? ' · <a href="https://maps.google.com/?q=' + encodeURIComponent(d.lieu) + '" target="_blank" rel="noopener">' + esc(d.lieu) + '</a>' : '') +
       '</p></div></div>' +
       (interventionsDe(d.id).length ? '<div class="card"><h2>Interventions prévues</h2>' + listeInterventions(interventionsDe(d.id)) + '</div>' : '') +
+      '<div class="card"><h2>Localisation</h2>' + blocLocalisation(d) + '</div>' +
       '<div class="card"><h2>Avancement</h2><div class="slider-box"><div class="pct" id="pct-val">' + pct + ' %</div>' +
       '<input type="range" min="0" max="100" step="5" value="' + pct + '" id="pct" aria-label="Avancement du chantier en pourcentage"' + (fini ? ' disabled' : '') + '></div>' +
-      '<p class="muted small" style="text-align:center;margin:4px 0 0">Glissez puis relâchez : c\'est enregistré tout seul.</p></div>' +
+      '<p class="muted small" style="text-align:center;margin:4px 0 0">Glissez puis relâchez : c\'est enregistré tout seul.</p>' +
+      blocTempsChantier(d, true) + '</div>' +
       (commandes && commandes.length ? '<div class="card"><h2>Matériel</h2>' + commandes.map((c) =>
         '<div style="margin-bottom:6px"><strong>' + esc(c.fournisseur) + '</strong> <span class="muted small">livraison ' + fr(c.dateLivraison, true) + '</span></div>' +
         blocReception(c)).join('') + '</div>' : '') +
+      '<div class="card"><h2>Reste à faire</h2>' + blocRAF(d) + '</div>' +
+      '<div class="card"><h2>Travaux supplémentaires</h2>' + blocTS(d) + '</div>' +
       '<div class="card"><h2>Ajouter un commentaire</h2>' +
       '<label class="field"><span class="muted small" style="font-weight:400">Pour dicter, touchez le micro du clavier.</span>' +
       '<textarea id="com-txt" rows="4" placeholder="Ce qui a été fait, ce qui manque, un souci…"></textarea></label>' +
@@ -2626,7 +2716,8 @@
           champ('Commentaire sur le devis', '<textarea name="commentaireDevis" rows="2">' + esc(d.commentaireDevis) + '</textarea>') +
           '<div class="row2">' + champ('Délai de relance de ce devis (jours)', input('delaiRelance', d.delaiRelance, 'number', 'min="1" placeholder="' + delai('relance_client') + ' par défaut"'), 'Vide = délai général') +
           champ('Prochaine relance', input('prochaineRelance', d.prochaineRelance, 'date')) + '</div>' +
-          champ('Nom du chantier', input('chantier', d.chantier)),
+          champ('Nom du chantier', input('chantier', d.chantier)) +
+          (d.dateValidation ? champTemps(d.tempsValeur, d.tempsUnite) : ''),
         valider: async (v) => {
           await agir('modifierDossier', { id, champs: v }, 'Dossier modifié');
         }
@@ -2992,6 +3083,70 @@
       async () => {
         await agir('factureFaite', { factureId: el.dataset.id }, 'Facture enregistrée');
       }, 'green'),
+    pctHeures: (el) => essayer(async () => {
+      await agir('avancement', { id: el.dataset.id, pct: Number(el.dataset.pct) }, 'Avancement : ' + el.dataset.pct + ' %');
+      if (S.dossier && S.dossier.dossier.id === el.dataset.id) S.dossier.dossier.avancement = el.dataset.pct;
+      await afficher();
+    }),
+    chantierAdresse: (el) => {
+      const d = S.dossier && S.dossier.dossier.id === el.dataset.id ? S.dossier.dossier : parId(el.dataset.id);
+      fenetre({
+        titre: 'Adresse du chantier', sousTitre: esc(nomChantier(d)),
+        corps: champ('Adresse complète', input('lieu', d.lieu || '', 'text', 'placeholder="N°, rue, code postal, commune"'), 'Elle est placée sur la carte et sert au calcul des trajets.'),
+        bouton: 'Enregistrer',
+        valider: async (v) => {
+          const r = await agir('adresseChantier', { id: d.id, lieu: v.lieu });
+          toast(r && r.resultat && r.resultat.trouve ? 'Adresse enregistrée' : 'Adresse enregistrée, mais introuvable sur la carte', !(r && r.resultat && r.resultat.trouve));
+          if (S.dossier && S.dossier.dossier.id === d.id) await chargerDossier(d.id);
+        }
+      });
+    },
+    chantierPosition: (el) => essayer(async () => {
+      const p = await maPosition();
+      await agir('positionChantier', { id: el.dataset.id, lat: p.lat, lng: p.lng }, 'Position du chantier enregistrée' + (p.precision > 100 ? ' (précision ' + p.precision + ' m)' : ''));
+      if (S.dossier && S.dossier.dossier.id === el.dataset.id) await chargerDossier(el.dataset.id);
+      await afficher();
+    }),
+    tsNouveau: (el) => {
+      const d = S.dossier && S.dossier.dossier.id === el.dataset.id ? S.dossier.dossier : parId(el.dataset.id);
+      fenetre({
+        titre: 'Travaux supplémentaires', sousTitre: esc(nomChantier(d)),
+        corps: '<p class="muted small" style="margin-top:0">Un mail part tout de suite à l\'administrateur, qui accepte ou refuse.</p>' +
+          champ('Qui les demande ? *', input('demandeur', d.client || '', 'text', 'placeholder="Nom du client ou de la personne"')) +
+          champ('Travaux demandés *', '<textarea name="description" rows="4" placeholder="Ex. : ajouter une plinthe sous la baie du salon"></textarea>', 'Pour dicter, touchez le micro du clavier.') +
+          champ('Estimation (€ HT, facultatif)', input('estimation', '', 'number', 'min="0" step="0.01" inputmode="decimal"')),
+        bouton: 'Envoyer la demande',
+        valider: async (v) => {
+          if (!v.demandeur) throw new Error('Indiquez qui demande ces travaux.');
+          if (!v.description) throw new Error('Décrivez les travaux supplémentaires.');
+          await agir('tsCreer', { dossierId: d.id, description: v.description, estimation: v.estimation, demandeur: v.demandeur }, 'Demande envoyée à l\'administrateur');
+        }
+      });
+    },
+    tsDecider: (el) => {
+      const ts = (S.data.travauxSupp || []).find((x) => x.id === el.dataset.id);
+      if (!ts) return;
+      const ok = el.dataset.decision === 'accepte';
+      fenetre({
+        titre: ok ? 'Accepter les travaux supplémentaires' : 'Refuser les travaux supplémentaires', sousTitre: esc(ts.demandeur || ts.demandePar || ''),
+        corps: '<p style="white-space:pre-line">' + esc(ts.description) + '</p>' + (ts.estimation ? '<p><strong>Estimation :</strong> ' + euros(Number(ts.estimation)) + ' HT</p>' : '') +
+          champ(ok ? 'Commentaire (facultatif)' : 'Motif du refus *', '<textarea name="motif" rows="2"></textarea>', 'Il apparaît dans l\'historique du chantier.'),
+        bouton: ok ? 'Accepter' : 'Refuser', classe: ok ? 'green' : 'danger',
+        valider: async (v) => {
+          if (!ok && !v.motif) throw new Error('Indiquez le motif du refus.');
+          await agir('tsDecider', { id: ts.id, decision: el.dataset.decision, motif: v.motif }, ok ? 'Travaux acceptés' : 'Travaux refusés');
+          if (S.dossier && S.dossier.dossier.id === ts.dossierId) await chargerDossier(ts.dossierId);
+        }
+      });
+    },
+    rafAjout: (el) => essayer(async () => {
+      const t = $('#raf-txt');
+      if (!t || !t.value.trim()) { toast('Écrivez ce qui reste à faire.', true); return; }
+      await agir('rafAjouter', { dossierId: el.dataset.id, libelle: t.value }, 'Ajouté au reste à faire');
+      await afficher();
+    }),
+    rafSuppr: (el) => essayer(async () => { await agir('rafSupprimer', { id: el.dataset.id }, 'Retiré'); await afficher(); }),
+    rafValider: (el) => essayer(async () => { await agir('rafValider', { dossierId: el.dataset.id }, 'Fin de chantier validée'); await afficher(); }),
     ajoutCom: (el) => essayer(async () => {
       const t = $('#com-txt').value.trim();
       if (!t) { toast('Écrivez ou dictez un commentaire.', true); return; }
@@ -3269,6 +3424,13 @@
   });
   document.addEventListener('change', (ev) => {
     const t = ev.target;
+    if (t.matches('input[data-rafcoche]')) {
+      const cible = t.checked;
+      essayer(async () => {
+        try { await agir('rafCocher', { id: t.dataset.id, fait: cible ? 'oui' : 'non' }); } catch (e) { t.checked = !cible; throw e; }
+        await afficher();
+      });
+    }
     if (t.matches('input[type=file][data-savfichier]')) {
       const fichiers = Array.from(t.files || []);
       const sid = t.dataset.id;
