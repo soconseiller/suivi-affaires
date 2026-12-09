@@ -332,6 +332,7 @@
       lien('#/equipe', 'Équipe et présences') +
       lien('#/conges', 'Congés et absences', c.conges, c.conges) +
       lien('#/trajets', 'Trajets (PDF)') +
+      lien('#/assistant', '🎙️ Assistant IA') +
       lien('#/telephone', 'Mon téléphone') +
       lien('#/reglages', 'Réglages') +
       '<div class="nav-user">' + esc(u.nom || u.email) + '<br><button type="button" data-act="logout">Se déconnecter</button>' + choixTheme() +
@@ -381,6 +382,7 @@
         case 'valides': html = estAdmin() ? vueValides() : '<div class="empty">Réservé aux administrateurs.</div>'; break;
         case 'reglages': html = estAdmin() ? vueReglages() : '<div class="empty">Réservé aux administrateurs.</div>'; break;
         case 'telephone': html = vueTelephone(); break;
+        case 'assistant': html = estAdmin() ? vueAssistant() : '<div class="empty">Réservé aux administrateurs.</div>'; break;
         case 'sav': html = !modActif('sav') ? '<div class="empty">Le SAV n\'est pas activé (Réglages &gt; Modules).</div>' : parts[1] ? vueSavFiche(parts[1]) : vueSav(); break;
         case 'terrain':
           if (parts[1]) { await chargerDossier(parts[1]); html = vueTerrainChantier(); } else html = vueTerrain();
@@ -1937,6 +1939,132 @@
       '</div>';
   }
 
+  /* ================================================================
+   * ASSISTANT IA (Claude, ChatGPT ou Gemini au choix) : réservé aux administrateurs
+   * ================================================================ */
+  const assistantEtat = () => (S.assistant = S.assistant || { msgs: [], attente: false, voix: lire('kalisud_voix') !== 'non' });
+  const SUGGESTIONS = ['Fais-moi le point', 'Quels devis dois-je relancer ?', 'Où en sont les chantiers en cours ?', 'Quels SAV sont à traiter ?'];
+  const iaInfo = () => S.data.ia || { actif: false, fournisseurs: [] };
+  const nomIa = () => { const i = iaInfo(); const f = (i.fournisseurs || []).find((x) => x.cle === i.fournisseur); return f ? f.nom.split(' (')[0] : 'l\'IA'; };
+
+  function lignesMessage(m, i) {
+    const copie = m.role === 'assistant' ? '<button type="button" class="link" data-act="iaCopier" data-m="' + i + '">copier</button>' : '';
+    const props = (m.props || []).map((p, j) => '<div class="chat-prop ' + p.etat + '"><strong>' + esc(p.resume) + '</strong>' +
+      (p.apercu ? '<p class="muted small" style="white-space:pre-line;margin:6px 0 0">' + esc(p.apercu) + '</p>' : '') +
+      (p.etat === 'attente'
+        ? '<div class="actions" style="margin-top:8px"><button class="btn small green" data-act="iaValider" data-m="' + i + '" data-p="' + j + '">Valider</button>' +
+          '<button class="btn small" data-act="iaRefuser" data-m="' + i + '" data-p="' + j + '">Refuser</button></div>'
+        : '<p class="muted small" style="margin:6px 0 0">' + (p.etat === 'ok' ? '✔ Fait' : '✖ Refusé') + '</p>') + '</div>').join('');
+    return '<div class="chat-msg ' + m.role + '"><div class="chat-bulle">' + esc(m.content) + '</div>' + props + (copie ? '<div class="chat-outils">' + copie + '</div>' : '') + '</div>';
+  }
+  function fenetreChat() {
+    const st = assistantEtat();
+    if (!st.msgs.length) return '<p class="muted" style="margin:0 0 10px">Parlez ou écrivez. Je peux faire le point, chercher un dossier, rédiger un mail ou un compte rendu, noter un avancement ou créer un SAV. Vous validez toujours avant que quelque chose change.</p>' +
+      '<div class="chat-idees">' + SUGGESTIONS.map((s) => '<button type="button" class="btn small" data-act="iaIdee" data-t="' + esc(s) + '">' + esc(s) + '</button>').join('') + '</div>';
+    return st.msgs.map(lignesMessage).join('') + (st.attente ? '<div class="chat-msg assistant"><div class="chat-bulle muted">Je regarde…</div></div>' : '');
+  }
+  function majChat() {
+    const fil = $('#chat-fil');
+    if (!fil) return;
+    fil.innerHTML = fenetreChat();
+    fil.scrollTop = fil.scrollHeight;
+    const b = $('#chat-envoyer'); if (b) b.disabled = assistantEtat().attente;
+  }
+
+  function vueAssistant() {
+    const st = assistantEtat();
+    const i = iaInfo();
+    if (!i.actif) {
+      return '<div class="page-head"><div><h1>Assistant IA</h1><p>Parlez-lui : il lit vos dossiers et prépare le travail.</p></div></div>' +
+        '<div class="card"><h2>Il reste à l\'activer</h2>' +
+        '<p style="margin-top:0">Choisissez l\'IA que vous voulez utiliser : Claude, ChatGPT ou Gemini. Elles font toutes le même travail ici. Il faut un compte « développeur » chez celle que vous choisissez :</p>' +
+        '<ol class="ia-etapes">' +
+        '<li>Créez un compte sur la console de l\'IA choisie (' + (i.fournisseurs || []).map((f) => '<strong>' + esc(f.console) + '</strong> pour ' + esc(f.nom.split(' (')[0])).join(', ') + ').</li>' +
+        '<li>Ajoutez quelques euros de crédit si on vous le demande (5 € suffisent pour longtemps), puis créez une « clé API ».</li>' +
+        '<li>Copiez la clé et collez-la ici. Elle est vérifiée tout de suite.</li></ol>' +
+        '<div class="actions" style="margin:12px 0"><button class="btn primary" data-act="iaCle">Choisir l\'IA et coller la clé</button></div>' +
+        '<p class="muted small">Ce que vous écrivez à l\'assistant, et les informations des dossiers qu\'il consulte (clients, adresses, avancement), sont envoyés à l\'IA choisie pour obtenir la réponse. La clé est gardée dans le programme Google : elle n\'est jamais affichée ni renvoyée dans les écrans.</p></div>' + blocConnecteur();
+    }
+    return '<div class="page-head"><div><h1>Assistant IA</h1><p>Avec ' + esc(nomIa()) + '. Il lit vos dossiers, rédige et propose : rien ne change sans votre clic.</p></div>' +
+      '<div class="actions"><label class="check"><input type="checkbox" id="chat-voix"' + (st.voix ? ' checked' : '') + '> Lire les réponses à voix haute</label>' +
+      (st.msgs.length ? '<button class="btn small" data-act="iaNouveau">Nouvelle discussion</button>' : '') +
+      '<button class="btn small" data-act="iaCle">Changer d\'IA ou de clé</button></div></div>' +
+      '<div class="card chat"><div id="chat-fil" class="chat-fil">' + fenetreChat() + '</div>' +
+      '<div class="chat-saisie"><textarea id="chat-texte" rows="2" placeholder="Écrivez, ou touchez « Parler »…" aria-label="Votre message"></textarea>' +
+      '<div class="chat-boutons"><button type="button" class="btn" id="chat-micro" data-act="iaParler">🎙️ Parler</button>' +
+      '<button type="button" class="btn primary" id="chat-envoyer" data-act="iaEnvoyer">Envoyer</button></div></div></div>' + blocConnecteur();
+  }
+
+  /** Brancher Claude ou ChatGPT (abonnement de l'utilisateur) sur l'appli : un lien secret par administrateur */
+  function blocConnecteur() {
+    return '<div class="card" style="margin-top:16px"><h2>Utiliser l\'appli depuis Claude ou ChatGPT</h2>' +
+      '<p class="muted small" style="margin-top:0">Si vous avez un abonnement Claude ou ChatGPT, vous pouvez leur parler directement, sur l\'ordinateur ou le téléphone : ils lisent et mettent à jour cette appli. Créez un lien, puis collez-le :</p>' +
+      '<ul class="ia-etapes"><li><strong>Claude</strong> : Paramètres › Connecteurs › Ajouter un connecteur personnalisé.</li>' +
+      '<li><strong>ChatGPT</strong> : Paramètres › Applications et connecteurs › Paramètres avancés › Mode développeur, puis « Créer » un connecteur (sans authentification).</li></ul>' +
+      '<p class="muted small">Le lien donne accès à vos données : ne le partagez pas. Vous pouvez le retirer ici à tout moment. Gemini ne propose pas encore ce branchement.</p>' +
+      '<div id="mcp-liste" class="muted small">Chargement des liens…</div>' +
+      '<div class="actions" style="margin-top:10px"><button class="btn" data-act="mcpCreer">Créer un lien</button></div></div>';
+  }
+  async function chargerLiensMcp() {
+    if (!$('#mcp-liste')) return;
+    try {
+      const liens = await api('mcpListe', {});
+      const z = $('#mcp-liste'); if (!z) return;
+      z.innerHTML = liens.length ? '<ul class="mini-list">' + liens.map((l) => '<li><span>' + esc(l.nom) + ' · ' + esc(nomUser(l.email)) + '<br><span class="muted small">créé le ' + fr(String(l.cree).slice(0, 10)) + '</span></span>' +
+        '<span class="actions" style="justify-content:flex-end"><button class="link danger" data-act="mcpRetirer" data-id="' + esc(l.id) + '">retirer</button></span></li>').join('') + '</ul>' : 'Aucun lien pour le moment.';
+    } catch (e) { const z = $('#mcp-liste'); if (z) z.textContent = 'Liste indisponible : ' + e.message; }
+  }
+
+  function dire(texte) {
+    if (!window.speechSynthesis || !assistantEtat().voix) return;
+    try {
+      speechSynthesis.cancel();
+      const u = new SpeechSynthesisUtterance(String(texte).replace(/[*_#`>]/g, '').replace(/\s+/g, ' ').slice(0, 1500));
+      u.lang = 'fr-FR';
+      speechSynthesis.speak(u);
+    } catch (e) { /* lecture vocale indisponible */ }
+  }
+  /** Envoie le message ; la discussion (texte seulement) repart au programme à chaque tour */
+  async function iaEnvoyer(texte) {
+    const st = assistantEtat();
+    texte = String(texte || '').trim();
+    if (!texte || st.attente) return;
+    st.msgs.push({ role: 'user', content: texte });
+    st.attente = true;
+    const c = $('#chat-texte'); if (c) c.value = '';
+    majChat();
+    try {
+      const historique = st.msgs.map((m) => ({
+        role: m.role,
+        content: m.content + (m.props && m.props.length ? '\n[Propositions : ' + m.props.map((p) => p.resume + ' — ' + (p.etat === 'ok' ? 'VALIDÉE ET FAITE' : p.etat === 'non' ? 'refusée' : 'en attente de validation')).join(' ; ') + ']' : '')
+      }));
+      const r = await api('iaDiscuter', { messages: historique });
+      st.msgs.push({ role: 'assistant', content: r.texte, props: (r.propositions || []).map((p) => Object.assign(p, { etat: 'attente' })) });
+      dire(r.texte);
+    } catch (e) {
+      st.msgs.push({ role: 'assistant', content: 'Je n\'ai pas pu répondre : ' + e.message });
+    } finally {
+      st.attente = false;
+      majChat();
+    }
+  }
+  function iaMicro() {
+    const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+    const b = $('#chat-micro');
+    if (!SR) { toast('La dictée n\'est pas disponible ici : utilisez le micro du clavier.', true); const t = $('#chat-texte'); if (t) t.focus(); return; }
+    if (S.reco) { try { S.reco.stop(); } catch (e) { /* déjà arrêtée */ } return; }
+    try { speechSynthesis.cancel(); } catch (e) { /* rien à couper */ }
+    const r = new SR();
+    S.reco = r;
+    r.lang = 'fr-FR'; r.interimResults = true; r.continuous = false;
+    let final = '';
+    r.onresult = (e) => { final = Array.from(e.results).map((x) => x[0].transcript).join(' '); const c = $('#chat-texte'); if (c) c.value = final; };
+    r.onerror = (e) => { toast(e.error === 'not-allowed' ? 'Micro refusé : autorisez-le dans le navigateur.' : 'Je n\'ai pas bien entendu, réessayez.', true); };
+    r.onend = () => { S.reco = null; const bb = $('#chat-micro'); if (bb) bb.textContent = '🎙️ Parler'; if (final.trim()) iaEnvoyer(final); };
+    r.start();
+    if (b) b.textContent = '⏹ J\'écoute…';
+  }
+
   function vueTerrainChantier() {
     const { dossier: d, commentaires, factures, commandes } = S.dossier;
     const pct = Number(d.avancement) || 0;
@@ -3092,6 +3220,57 @@
       async () => {
         await agir('factureFaite', { factureId: el.dataset.id }, 'Facture enregistrée');
       }, 'green'),
+    iaCle: () => {
+      const i = iaInfo();
+      const fs = i.fournisseurs || [];
+      const cur = i.fournisseur || 'claude';
+      fenetre({
+        titre: 'Assistant IA', sousTitre: 'Choisissez l\'IA et collez sa clé',
+        corps: '<div class="field"><span>Quelle IA ?</span><div class="choices">' + fs.map((f) => '<label><input type="radio" name="fournisseur" value="' + f.cle + '"' + (f.cle === cur ? ' checked' : '') + '><span>' + esc(f.nom) + '</span></label>').join('') + '</div></div>' +
+          champ('Clé API', '<input type="password" name="cle" autocomplete="off" spellcheck="false" placeholder="' + (i.actif ? 'Laisser vide pour garder la clé actuelle' : 'Collez la clé ici') + '">',
+            'Elle se crée sur la console de l\'IA (' + fs.map((f) => esc(f.console)).join(', ') + '). Elle reste dans le programme Google et n\'est jamais réaffichée.') +
+          '<details style="margin-bottom:12px"><summary class="small">Réglage avancé : modèle</summary>' +
+          champ('Modèle', input('modele', i.actif ? i.modele : '', 'text', 'placeholder="Vide = modèle conseillé"'), 'Modèles conseillés : ' + fs.map((f) => esc(f.nom.split(' (')[0]) + ' → ' + esc(f.modele)).join(' · ') + '.') + '</details>' +
+          (i.actif ? '<p class="muted small"><button type="button" class="link danger" data-act="iaCleRetirer">Retirer la clé (l\'assistant s\'arrête)</button></p>' : ''),
+        bouton: 'Vérifier et enregistrer',
+        valider: async (v) => {
+          if (!v.fournisseur) throw new Error('Choisissez une IA.');
+          const modele = v.fournisseur === i.fournisseur ? v.modele : (v.modele && v.modele !== i.modele ? v.modele : '');
+          await agir('iaCle', { fournisseur: v.fournisseur, cle: v.cle, modele }, 'C\'est bon : l\'assistant est prêt');
+        }
+      });
+    },
+    iaCleRetirer: () => FORMS.confirmer('Retirer la clé ?', 'L\'assistant ne répondra plus tant qu\'une clé n\'est pas remise.', 'Retirer',
+      () => agir('iaCle', { retirer: true }, 'Clé retirée'), 'danger'),
+    iaEnvoyer: () => { const c = $('#chat-texte'); iaEnvoyer(c ? c.value : ''); },
+    iaParler: () => iaMicro(),
+    iaIdee: (el) => iaEnvoyer(el.dataset.t),
+    iaNouveau: () => { S.assistant = null; try { speechSynthesis.cancel(); } catch (e) { /* rien */ } afficher(); },
+    iaCopier: (el) => { const m = assistantEtat().msgs[Number(el.dataset.m)]; if (m) copierLien(m.content, 'Texte copié'); },
+    iaRefuser: (el) => { const p = assistantEtat().msgs[Number(el.dataset.m)].props[Number(el.dataset.p)]; p.etat = 'non'; majChat(); },
+    iaValider: (el) => essayer(async () => {
+      const p = assistantEtat().msgs[Number(el.dataset.m)].props[Number(el.dataset.p)];
+      if (p.etat !== 'attente') return;
+      p.etat = 'ok';
+      majChat();
+      try { await agir('iaAppliquer', { type: p.type, args: p.args }, 'Fait'); dessinerMenu('#/assistant'); }
+      catch (e) { p.etat = 'attente'; majChat(); throw e; }
+    }),
+    mcpCreer: () => fenetre({
+      titre: 'Créer un lien', sousTitre: 'Pour Claude ou ChatGPT',
+      corps: champ('Pour quelle IA ?', '<select name="nom"><option>Claude</option><option>ChatGPT</option></select>'),
+      bouton: 'Créer le lien',
+      valider: async (v) => {
+        const r = await api('mcpCreer', { nom: v.nom });
+        setTimeout(() => fenetre({
+          titre: 'Votre lien pour ' + esc(v.nom),
+          corps: '<p>Copiez ce lien et collez-le dans ' + esc(v.nom) + '. Il ne sera plus affiché ensuite.</p><textarea readonly rows="3" style="width:100%" onclick="this.select()">' + esc(r.url) + '</textarea>',
+          bouton: 'Copier le lien', valider: async () => { await copierLien(r.url, 'Lien copié'); }
+        }), 50);
+      }
+    }),
+    mcpRetirer: (el) => FORMS.confirmer('Retirer ce lien ?', 'L\'IA branchée avec ce lien n\'aura plus accès à l\'appli.', 'Retirer',
+      () => api('mcpRetirer', { id: el.dataset.id }).then(() => { toast('Lien retiré'); }), 'danger'),
     pctHeures: (el) => essayer(async () => {
       await agir('avancement', { id: el.dataset.id, pct: Number(el.dataset.pct) }, 'Avancement : ' + el.dataset.pct + ' %');
       if (S.dossier && S.dossier.dossier.id === el.dataset.id) S.dossier.dossier.avancement = el.dataset.pct;
@@ -3367,6 +3546,13 @@
         if (ev.key === 'Enter') { const a = box.querySelector('a'); if (a) location.hash = a.getAttribute('href'); }
         if (ev.key === 'Escape') { inp.value = ''; chercher(); }
       };
+    }
+    if (page === 'assistant') {
+      chargerLiensMcp();
+      const t = $('#chat-texte'), v = $('#chat-voix'), fil = $('#chat-fil');
+      if (fil) fil.scrollTop = fil.scrollHeight;
+      if (t) t.onkeydown = (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); iaEnvoyer(t.value); } };
+      if (v) v.onchange = () => { assistantEtat().voix = v.checked; try { localStorage.setItem('kalisud_voix', v.checked ? 'oui' : 'non'); } catch (e) { /* rien */ } if (!v.checked) { try { speechSynthesis.cancel(); } catch (e) { /* rien */ } } };
     }
     if (page === 'valides' && $('#dv-q')) {
       const q = $('#dv-q');
