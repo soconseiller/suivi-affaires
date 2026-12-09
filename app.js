@@ -53,7 +53,8 @@
   const ETAPES = () => (S.data && S.data.etapes) || {};
   const mailCfg = (cle) => (S.data.mails || []).find((m) => m.cle === cle) || {};
   const delai = (cle) => Number(mailCfg(cle).delaiJours || 0);
-  const nomClient = (d) => d.client || d.titreRdv || 'Sans nom';
+  // Chantier par tranches : le nom de la tranche suit le nom du client partout (listes, fiches, fenêtres)
+  const nomClient = (d) => (d.client || d.titreRdv || 'Sans nom') + (d.trancheNom ? ' – ' + d.trancheNom : '');
   const nomChantier = (d) => d.chantier || nomClient(d);
   const parId = (id) => S.data.dossiers.find((d) => d.id === id);
   const estAdmin = () => S.data && S.data.user.role === 'admin';
@@ -804,7 +805,7 @@
       .filter((d) => !qq || n([d.client, d.titreRdv, d.numDevis, d.numCommande, d.chantier, d.lieu].join(' ')).indexOf(qq) >= 0)
       .sort((a, b) => (a.dateValidation < b.dateValidation ? 1 : -1));
     // Taux : devis envoyés sur la période, et combien ont été validés
-    const envoyes = S.data.dossiers.filter((d) => dansPeriode(d.dateDevis));
+    const envoyes = S.data.dossiers.filter((d) => dansPeriode(d.dateDevis) && d.source !== 'tranche');
     const acceptes = envoyes.filter((d) => d.dateValidation && d.etape !== 'refuse' && d.etape !== 'ignore');
     const refuses = envoyes.filter((d) => d.etape === 'refuse');
     const attente = envoyes.filter((d) => d.etape === 'devis_envoye');
@@ -968,7 +969,9 @@
         ['Validé le', fr(d.dateValidation)],
         ['N° de commande', d.numCommande ? esc(d.numCommande) : '<span class="pill amber">à saisir</span>'],
         ['Chantier', esc(d.chantier)]
-      ]) : '<p class="muted">Devis pas encore validé.</p>') + '</div>' +
+      ]) : '<p class="muted">Devis pas encore validé.</p>') +
+      (d.dateValidation && !d.groupeId && ouvert(d) && estAdmin() ? '<div style="margin-top:10px"><button class="btn small" data-act="tranches" data-id="' + d.id + '">Découper en tranches</button></div>' : '') + '</div>' +
+      blocTranches(d) +
       '<div class="card"><h2>Matériel <span>' + (d.dateValidation && ouvert(d) ? '<button class="btn ghost" data-act="commande" data-id="' + d.id + '">+ Ajouter</button>' : '') + '</span></h2>' +
       (commandes.length ? '<div class="stack">' + commandes.map((c) =>
         '<div style="border:1px solid var(--line);border-radius:8px;padding:12px">' +
@@ -2065,6 +2068,59 @@
     if (b) b.textContent = '⏹ J\'écoute…';
   }
 
+  /* ================================================================
+   * CHANTIERS PAR TRANCHES (repris de CSD)
+   * ================================================================ */
+  /** Lignes de saisie des tranches (nb lignes au départ, numéro de la première, étiquette de la première ligne) */
+  function brancherTranches(form, nb, premierNum, etiquettePremiere) {
+    const liste = form.querySelector('[data-tr-liste]');
+    const majTotal = () => {
+      const mts = Array.from(liste.querySelectorAll('.tr-montant')).map((i) => Number(String(i.value).replace(',', '.'))).filter((n) => isFinite(n) && n > 0);
+      form.querySelector('[data-tr-total]').textContent = mts.length ? 'Total des tranches : ' + euros(mts.reduce((a, b) => a + b, 0)) : '';
+    };
+    const ligne = () => {
+      const rang = liste.children.length;
+      const li = document.createElement('div');
+      li.className = 'tr-ligne';
+      li.innerHTML = (rang === 0 && etiquettePremiere ? '<div class="small" style="font-weight:700;margin-bottom:4px">' + esc(etiquettePremiere) + '</div>' : '') +
+        '<div class="row2">' + champ('Nom de la tranche', '<input type="text" class="tr-nom" value="Tranche ' + (premierNum + rang) + '">') +
+        champ('Montant (€ HT)', '<input class="tr-montant" type="number" min="0" step="0.01" inputmode="decimal" placeholder="Facultatif">') + '</div>' +
+        '<div class="row2">' + champ('Date prévue', '<input class="tr-date" type="date">') +
+        champ('Travaux de cette tranche', '<input type="text" class="tr-desc" placeholder="Ex. : étage, façade nord…">') + '</div>' +
+        '<button type="button" class="link tr-retirer">Retirer cette tranche</button>';
+      li.querySelector('.tr-retirer').onclick = () => { li.remove(); majTotal(); };
+      li.querySelector('.tr-montant').oninput = majTotal;
+      liste.appendChild(li);
+    };
+    for (let i = 0; i < nb; i++) ligne();
+    form.querySelector('[data-tr-ajout]').onclick = ligne;
+  }
+  function lireTranches(form) {
+    return Array.from(form.querySelectorAll('.tr-ligne')).map((li) => ({
+      nom: li.querySelector('.tr-nom').value.trim(), montant: li.querySelector('.tr-montant').value,
+      date: li.querySelector('.tr-date').value, desc: li.querySelector('.tr-desc').value.trim()
+    })).filter((t) => t.nom);
+  }
+  /** La tranche en cours et les autres tranches du même devis */
+  function blocTranches(d) {
+    if (!d.groupeId) return '';
+    const soeurs = ((S.data && S.data.dossiers) || []).filter((x) => x.groupeId === d.groupeId)
+      .sort((a, b) => Number(a.trancheNum || 0) - Number(b.trancheNum || 0));
+    if (soeurs.length < 2) return '';
+    const total = soeurs.reduce((t, x) => t + (Number(x.trancheMontant) || 0), 0);
+    const lignes = soeurs.map((x) => '<li' + (x.id === d.id ? ' style="font-weight:700"' : '') + '>' +
+      (x.id === d.id ? esc(x.trancheNom || 'Tranche ' + x.trancheNum) : '<a href="#/dossier/' + esc(x.id) + '">' + esc(x.trancheNom || 'Tranche ' + x.trancheNum) + '</a>') +
+      (x.trancheDesc ? ' <span class="muted small">· ' + esc(x.trancheDesc) + '</span>' : '') +
+      (x.trancheMontant ? ' <span class="muted small">· ' + euros(Number(x.trancheMontant)) + '</span>' : '') +
+      (x.trancheDate ? ' <span class="muted small">· prévue le ' + fr(x.trancheDate) + '</span>' : '') +
+      ' ' + pillEtape(x) + '</li>').join('');
+    const premier = soeurs[0] && soeurs[0].id === d.id;
+    return '<div class="card"><h2>Tranches du devis ' + esc(d.numDevis || '') + '</h2><ul class="tr-liste">' + lignes + '</ul>' +
+      (total && estAdmin() ? '<p class="muted small" style="margin-bottom:0">Total des tranches : ' + euros(total) + '</p>' : '') +
+      (estAdmin() ? '<div class="actions" style="margin-top:10px"><button class="btn small" data-act="tranches" data-id="' + d.id + '">+ Ajouter une tranche</button>' +
+        (d.etape === 'commande' && !d.dateDebut && !premier ? '<button class="btn small danger" data-act="retirerTranche" data-id="' + d.id + '">Retirer cette tranche</button>' : '') + '</div>' : '') + '</div>';
+  }
+
   function vueTerrainChantier() {
     const { dossier: d, commentaires, factures, commandes } = S.dossier;
     const pct = Number(d.avancement) || 0;
@@ -2702,6 +2758,47 @@
         }
       });
     },
+    /** Découper en tranches un devis déjà validé, ou ajouter des tranches à un chantier déjà découpé */
+    tranches(id) {
+      const d = S.dossier && S.dossier.dossier.id === id ? S.dossier.dossier : parId(id);
+      const deja = !!d.groupeId;
+      fenetre({
+        titre: deja ? 'Ajouter des tranches' : 'Découper en tranches', sousTitre: esc(nomClient(d)) + (d.numDevis ? ' · devis ' + esc(d.numDevis) : ''),
+        corps: '<p class="muted small" style="margin-top:0">' + (deja
+          ? 'Les nouvelles tranches ont chacune leur fiche et repartent à « Matériel à commander ».'
+          : 'La première tranche est ce dossier : il garde son avancement actuel. Les autres tranches ont chacune leur fiche et repartent à « Matériel à commander ».') + '</p>' +
+          '<div data-tr-liste></div><button type="button" class="link" data-tr-ajout>+ Ajouter une tranche</button><p class="muted small" data-tr-total></p>',
+        bouton: deja ? 'Ajouter' : 'Découper',
+        apres: (form) => {
+          const freres = ((S.data && S.data.dossiers) || []).filter((x) => x.groupeId && x.groupeId === d.groupeId);
+          const dernier = freres.reduce((m, x) => Math.max(m, Number(x.trancheNum || 0)), 0);
+          brancherTranches(form, deja ? 1 : 2, deja ? dernier + 1 : 1, deja ? '' : 'Ce dossier');
+        },
+        valider: async (v, form) => {
+          const tranches = lireTranches(form);
+          if (tranches.length < (deja ? 1 : 2)) throw new Error(deja ? 'Indiquez au moins une tranche.' : 'Indiquez au moins 2 tranches.');
+          await agir('ajouterTranches', { id, tranches }, deja ? 'Tranche(s) ajoutée(s)' : 'Devis découpé en ' + tranches.length + ' tranches');
+          if (S.dossier && S.dossier.dossier.id === id) await chargerDossier(id);
+        }
+      });
+    },
+    /** Retirer une tranche qui n'a pas encore démarré */
+    retirerTranche(id) {
+      const d = S.dossier && S.dossier.dossier.id === id ? S.dossier.dossier : parId(id);
+      const autre = ((S.data && S.data.dossiers) || []).find((x) => x.groupeId && x.groupeId === d.groupeId && x.id !== id);
+      fenetre({
+        titre: 'Retirer cette tranche', sousTitre: esc(d.trancheNom || nomChantier(d)),
+        corps: '<p>La fiche de cette tranche sera <strong>supprimée</strong> (avec ses commentaires et documents). Les autres tranches seront renumérotées. ' +
+          'S\'il ne reste qu\'une tranche, le devis redevient un chantier normal.</p>' +
+          champ('Motif *', '<textarea name="motif" rows="2" placeholder="Ex. : tranche annulée, créée par erreur…"></textarea>'),
+        bouton: 'Retirer la tranche', classe: 'danger',
+        valider: async (v) => {
+          if (!v.motif) throw new Error('Indiquez le motif.');
+          await agir('retirerTranche', { id, motif: v.motif }, 'Tranche retirée');
+          location.hash = autre ? '#/dossier/' + autre.id : '#/commandes';
+        }
+      });
+    },
     reponse(id) {
       const d = parId(id);
       const motifs = String(S.data.reglages.motifsRefus || '').split(',').map((s) => s.trim()).filter(Boolean);
@@ -2717,8 +2814,18 @@
           '<div data-pane="refuse" hidden>' + champ('Motif du refus', '<select name="motif">' + motifs.map((m) => '<option>' + esc(m) + '</option>').join('') + '</select>') +
           champ('Commentaire', '<textarea name="commentaire" rows="3"></textarea>') + '</div>' +
           '<div data-pane="valide" hidden>' + champ('Numéro de commande', input('numCommande', ''), 'Celui d\'Hercule Pro. Vous pourrez le saisir plus tard si vous ne l\'avez pas encore.') +
+          '<div data-sans-tranche>' + champTemps('', 'jour') + '</div>' +
+          '<label class="check" style="margin:10px 0"><input type="checkbox" name="parTranches"> <span>Ce chantier se fait en plusieurs tranches</span></label>' +
+          '<div data-tranches hidden>' +
+          '<p class="muted small" style="margin-top:0">Chaque tranche aura sa propre fiche et suivra tout le circuit : commande du matériel, planification, chantier, facturation.</p>' +
+          '<div data-tr-liste></div><button type="button" class="link" data-tr-ajout>+ Ajouter une tranche</button><p class="muted small" data-tr-total></p></div>' +
           '<p class="muted small">Un mail « Nouvelle commande » sera envoyé.</p></div>',
         apres: (form) => {
+          brancherTranches(form, 2, 1);
+          form.querySelector('[name=parTranches]').onchange = (e) => {
+            form.querySelector('[data-tranches]').hidden = !e.target.checked;
+            form.querySelector('[data-sans-tranche]').hidden = e.target.checked;
+          };
           const maj = () => {
             const t = form.querySelector('input[name=type]:checked').value;
             form.querySelectorAll('[data-pane]').forEach((p) => { p.hidden = p.dataset.pane !== t; });
@@ -2727,10 +2834,16 @@
           form.querySelectorAll('input[name=type]').forEach((r) => { r.onchange = maj; });
           maj();
         },
-        valider: (v) => {
+        valider: (v, form) => {
           if (v.type === 'report' && !v.date) throw new Error('Choisissez la date de la prochaine relance.');
-          const msg = { report: 'Relance reportée au ' + fr(v.date), refuse: 'Devis classé en refus', valide: 'Devis validé, commande créée' }[v.type];
-          return agir('reponseClient', Object.assign({ id }, v), msg);
+          let tranches = [];
+          if (v.type === 'valide' && form.querySelector('[name=parTranches]').checked) {
+            tranches = lireTranches(form);
+            if (tranches.length < 2) throw new Error('Indiquez au moins 2 tranches, ou décochez la case.');
+          }
+          delete v.parTranches;
+          const msg = { report: 'Relance reportée au ' + fr(v.date), refuse: 'Devis classé en refus', valide: tranches.length ? 'Devis validé : ' + tranches.length + ' tranches créées' : 'Devis validé, commande créée' }[v.type];
+          return agir('reponseClient', Object.assign({ id }, v, { tranches }), msg);
         }
       });
     },
@@ -3205,6 +3318,8 @@
     },    ignorer: (el) => FORMS.confirmer('Ignorer ce rendez-vous ?', 'Il ne sera plus proposé dans les devis à faire. Vous le retrouverez dans les archives.', 'Ignorer',
       () => agir('ignorer', { id: el.dataset.id }, 'Rendez-vous ignoré')),
     reponse: (el) => FORMS.reponse(el.dataset.id),
+    tranches: (el) => FORMS.tranches(el.dataset.id),
+    retirerTranche: (el) => FORMS.retirerTranche(el.dataset.id),
     theme: (el) => { if (self.KALISUD_THEME) self.KALISUD_THEME.changer(el.dataset.t); dessinerMenu('#/' + (location.hash.replace(/^#\/?/, '').split('/')[0] || '')); },
     dvPeriode: (el) => { S.dvPeriode = el.dataset.p; afficher(); },
     reviser: (el) => FORMS.confirmer('Devis à réviser ?', 'Le devis revient dans « Devis à faire » demain, et le compteur de relances repart à zéro.', 'À réviser',
