@@ -1,6 +1,6 @@
 // Branchement aux IA (serveur MCP, sans état) : relaie les outils vers le programme Google de Kalisud.
 // Le lien secret (?k=...) identifie un administrateur ; le programme vérifie tout à chaque appel.
-// Fonctionne avec Claude (connecteur personnalisé) et ChatGPT (connecteur en mode développeur).
+// Fonctionne avec Claude (connecteur personnalisé), ChatGPT (mode développeur) et Gemini (Connected Apps › custom app).
 const fs = require('fs');
 const path = require('path');
 

@@ -2000,11 +2000,13 @@
 
   /** Brancher Claude ou ChatGPT (abonnement de l'utilisateur) sur l'appli : un lien secret par administrateur */
   function blocConnecteur() {
-    return '<div class="card" style="margin-top:16px"><h2>Utiliser l\'appli depuis Claude ou ChatGPT</h2>' +
-      '<p class="muted small" style="margin-top:0">Si vous avez un abonnement Claude ou ChatGPT, vous pouvez leur parler directement, sur l\'ordinateur ou le téléphone : ils lisent et mettent à jour cette appli. Créez un lien, puis collez-le :</p>' +
+    return '<div class="card" style="margin-top:16px"><h2>Utiliser l\'appli depuis Claude, ChatGPT ou Gemini</h2>' +
+      '<p class="muted small" style="margin-top:0">Si vous utilisez Claude, ChatGPT ou Gemini, vous pouvez leur parler directement, sur l\'ordinateur ou le téléphone : ils lisent et mettent à jour cette appli. Créez un lien, puis collez-le :</p>' +
       '<ul class="ia-etapes"><li><strong>Claude</strong> : Paramètres › Connecteurs › Ajouter un connecteur personnalisé.</li>' +
-      '<li><strong>ChatGPT</strong> : Paramètres › Applications et connecteurs › Paramètres avancés › Mode développeur, puis « Créer » un connecteur (sans authentification).</li></ul>' +
-      '<p class="muted small">Le lien donne accès à vos données : ne le partagez pas. Vous pouvez le retirer ici à tout moment. Gemini ne propose pas encore ce branchement.</p>' +
+      '<li><strong>ChatGPT</strong> : Paramètres › Applications et connecteurs › Paramètres avancés › Mode développeur, puis « Créer » un connecteur (sans authentification).</li>' +
+      '<li><strong>Gemini</strong> : sur l\'ordinateur, ouvrez gemini.google.com › Paramètres › Connected Apps › « Add a custom app », collez le lien puis validez. Le branchement apparaît ensuite aussi dans l\'appli Gemini du téléphone. ' +
+      '<span class="muted">Conditions : compte Google personnel (pas professionnel), langue de Gemini en anglais et « Activité Gemini / Keep » activée pour l\'instant.</span></li></ul>' +
+      '<p class="muted small">Le lien donne accès à vos données : ne le partagez pas. Vous pouvez le retirer ici à tout moment. Les menus de ces applis changent souvent : si le chemin a bougé, cherchez « connecteur » ou « custom app » dans leurs paramètres.</p>' +
       '<div id="mcp-liste" class="muted small">Chargement des liens…</div>' +
       '<div class="actions" style="margin-top:10px"><button class="btn" data-act="mcpCreer">Créer un lien</button></div></div>';
   }
@@ -3372,8 +3374,8 @@
       catch (e) { p.etat = 'attente'; majChat(); throw e; }
     }),
     mcpCreer: () => fenetre({
-      titre: 'Créer un lien', sousTitre: 'Pour Claude ou ChatGPT',
-      corps: champ('Pour quelle IA ?', '<select name="nom"><option>Claude</option><option>ChatGPT</option></select>'),
+      titre: 'Créer un lien', sousTitre: 'Pour Claude, ChatGPT ou Gemini',
+      corps: champ('Pour quelle IA ?', '<select name="nom"><option>Claude</option><option>ChatGPT</option><option>Gemini</option></select>'),
       bouton: 'Créer le lien',
       valider: async (v) => {
         const r = await api('mcpCreer', { nom: v.nom });
